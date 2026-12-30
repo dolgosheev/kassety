@@ -674,6 +674,8 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         guard !recording, !finishing, id != micMark else { return }
         store.set(id, forKey: "mic"); micMark = id; relink()
     }
+    /// Только для снимков в README: вид «адаптер подключён, кассета ещё не играет» без самого адаптера
+    func stageIdle() { guard debug else { return }; linkNo += 1; ready = true; issue = { "" }; q.async { self.signal = .blue } }
     private func relink() { linkNo += 1; ready = false; issue = { T("Переключаю устройство…") }; connect() }
     func connect() {
         sessionQ.async { [self] in
@@ -2545,6 +2547,32 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
                     at(0.3) { snap("ui-name-busy")
                         self.engine.naming!.name = "  моя копия.MKV "; print("своё имя:", self.engine.confirmName() ?? "принято", "| окно закрыто:", self.engine.naming == nil)
                         at(0.5) { wait { print("файлы:", ((try? FileManager.default.contentsOfDirectory(atPath: self.engine.folder.path)) ?? []).filter { !$0.hasPrefix(".") && !$0.hasSuffix(".png") }.sorted()); fflush(stdout); exit(0) } } } } }
+            return
+        case "shots": // экраны для README: печатает «shot имя», окно в этот момент снимает app/shots.sh
+            let e = engine, ru = Lang.current == .ru
+            func shot(_ n: String) { print("shot", n); fflush(stdout) }
+            func until(_ c: @escaping () -> Bool, _ f: @escaping () -> Void) { if c() { f() } else { at(0.2) { until(c, f) } } }
+            func file(_ n: Int, _ list: [URL]) -> URL { list.first { $0.deletingPathExtension().lastPathComponent == T("Кассета \(n)") } ?? list[0] }
+            // подсказки «Вводили раньше» в проверочных настройках: вместо следов прежних проверок демо-значения
+            store.set(ru ? ["Дача", "Сочи", "Школа"] : ["Country house", "Seaside", "School"], forKey: "memory.place")
+            store.set(ru ? ["Мама", "Папа", "Бабушка", "Дедушка"] : ["Mom", "Dad", "Grandma", "Grandpa"], forKey: "memory.people"); store.removeObject(forKey: "memory.tags")
+            at(2) { e.stageIdle() }
+            at(2.8) { shot("main") }
+            at(3.6) { e.openSource() }
+            at(4.6) { e.cams = [Source(id: "c", name: "USB2.0 PC CAMERA")]; e.mics = [Source(id: "m0", name: ru ? "Микрофон MacBook Pro" : "MacBook Pro Microphone"), Source(id: "m", name: "USB2.0 MIC")]; e.camMark = "c"; e.micMark = "m" }
+            at(5.1) { shot("source") }
+            at(5.8) { e.sourceOpen = false; e.openTrim(); e.startTrim(file(1, e.pick!.files)) }
+            at(7.6) { let t = e.trim!; for s in [12.0, 40, 52, 80] { t.go(s); t.split() }; t.set(2, gone: true); t.set(4, gone: true); t.go(31) }
+            at(9.8) { shot("trim") }
+            at(10.6) { e.closeTrim(); e.openInfo(); let ed = e.editor!; ed.file = file(1, ed.files)
+                ed.form.info = ru ? Info(date: "Лето 1998", place: "Дача", people: "Мама, папа, бабушка", tags: ["Семья", "Отпуск"], note: "Первая кассета из коробки")
+                    : Info(date: "Summer 1998", place: "Country house", people: "Mom, Dad, Grandma", tags: ["Family", "Vacation"], note: "The first tape from the box")
+                ed.go(24) }
+            at(12.8) { shot("info") }
+            at(13.6) { e.closeInfo(); e.openMerge(); let m = e.merge!; for n in [2, 1] { m.add(file(n, m.files)) }; m.name = ru ? "Обе кассеты" : "Both tapes" }
+            at(15.4) { shot("merge") }
+            at(16.2) { e.merge = nil; e.openFormat(); let m = e.formatter!; m.file = file(1, m.files); m.quality = .medium
+                at(1) { until({ !VideoFormat.allCases.contains { m.estimate($0) == T("считаю") } }) { at(0.8) { shot("format"); at(1.2) { exit(0) } } } } }
             return
         case "source": // выбор устройства: подбор звука к картинке, окно выбора, запоминание, полоса про ffmpeg
             let a = Source(id: "c1", name: "USB2.0 PC CAMERA"), b = Source(id: "c2", name: "AV TO USB2.0", linked: ["m3"]), c = Source(id: "c3", name: "USB Video")

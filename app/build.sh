@@ -26,7 +26,13 @@ cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'P'
 "NSRemovableVolumesUsageDescription" = "用于将录像保存到外置磁盘";
 P
 : > "$APP/Contents/Resources/ru.lproj/InfoPlist.strings"
-swiftc -O -parse-as-library -swift-version 5 -suppress-warnings Kassety.swift -o "$APP/Contents/MacOS/kassety"
+# универсальная сборка: Apple Silicon и Intel, от macOS 14
+TMP="$(mktemp -d)"
+for A in arm64 x86_64; do
+  swiftc -O -parse-as-library -swift-version 5 -suppress-warnings -target "$A-apple-macos14.0" Kassety.swift -o "$TMP/kassety-$A"
+done
+lipo -create "$TMP/kassety-arm64" "$TMP/kassety-x86_64" -output "$APP/Contents/MacOS/kassety"
+rm -rf "$TMP"
 cat > "$APP/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
