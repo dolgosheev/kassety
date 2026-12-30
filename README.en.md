@@ -2,9 +2,9 @@
 
 # 📼 Tapes
 
-### Moves your VHS tapes onto a Mac<br>Play the tape, press “Record” — get a video file
+### A Mac app that digitizes VHS tapes<br>Play the tape, press “Record” — get a video file
 
-<a href="https://github.com/dolgosheev/kassety/releases/latest/download/Kassety.dmg"><img src="https://img.shields.io/badge/%E2%AC%87%20%20Download%20for%20Mac-ffcc33?style=for-the-badge" alt="Download for Mac" height="48"></a>
+<a href="https://github.com/dolgosheev/kassety/releases/latest/download/Kassety.dmg"><img src="docs/download-en.svg" width="300" alt="Download for Mac"></a>
 
 <img src="https://img.shields.io/badge/macOS-14_or_newer-1f6feb?logo=apple&logoColor=white" alt="macOS: 14 or newer">
 <img src="https://img.shields.io/badge/Mac-Apple_Silicon_and_Intel-8250df" alt="Mac: Apple Silicon and Intel">
@@ -16,6 +16,16 @@
 <img src="docs/en/main.jpg" width="720" alt="Main window">
 
 </div>
+
+## ✨ What it does
+
+- 🔴 Records a tape into a video file with one button
+- ⏱ Stops the recording by itself when the set time is up
+- ✂️ Cuts out the junk: blue screen, static, the empty end of the tape
+- 🧩 Joins several recordings into one
+- 🏷 Labels a recording: when it was shot, where, and who is in the frame
+- 🔄 Changes the format and shrinks the file
+- 🌍 Works in English, Russian and Chinese
 
 ## 🧰 What you need
 
@@ -65,7 +75,7 @@ The finished video is in **Movies → Tapes**
 > [!TIP]
 > Turn on “Auto-stop” and the recording stops by itself after the time you choose. You can walk away
 
-## ✨ What else it does
+## 🖼 What it looks like
 
 ### ✂️ Cut out the junk
 

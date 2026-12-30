@@ -2,9 +2,9 @@
 
 # 📼 Кассеты
 
-### Переносит видеокассеты в Mac<br>Включили кассету, нажали «Записать» — получили видеофайл
+### Программа для Mac, которая оцифровывает видеокассеты<br>Включили кассету, нажали «Записать» — получили видеофайл
 
-<a href="https://github.com/dolgosheev/kassety/releases/latest/download/Kassety.dmg"><img src="https://img.shields.io/badge/%E2%AC%87%20%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20%D0%B4%D0%BB%D1%8F%20Mac-ffcc33?style=for-the-badge" alt="Скачать для Mac" height="48"></a>
+<a href="https://github.com/dolgosheev/kassety/releases/latest/download/Kassety.dmg"><img src="docs/download-ru.svg" width="300" alt="Скачать для Mac"></a>
 
 <img src="https://img.shields.io/badge/macOS-14_%D0%B8_%D0%BD%D0%BE%D0%B2%D0%B5%D0%B5-1f6feb?logo=apple&logoColor=white" alt="macOS: 14 и новее">
 <img src="https://img.shields.io/badge/Mac-Apple_Silicon_%D0%B8_Intel-8250df" alt="Mac: Apple Silicon и Intel">
@@ -16,6 +16,16 @@
 <img src="docs/ru/main.jpg" width="720" alt="Главное окно «Кассет»">
 
 </div>
+
+## ✨ Что умеет
+
+- 🔴 Записывает кассету в видеофайл одной кнопкой
+- ⏱ Сама останавливает запись, когда выйдет заданное время
+- ✂️ Вырезает лишнее: синий экран, помехи, пустой конец кассеты
+- 🧩 Склеивает несколько записей в одну
+- 🏷 Подписывает запись: когда снято, где и кто в кадре
+- 🔄 Меняет формат и уменьшает файл
+- 🌍 Работает на русском, английском и китайском
 
 ## 🧰 Что нужно
 
@@ -65,7 +75,7 @@
 > [!TIP]
 > Включите «Автостоп» — и запись остановится сама через выбранное время. Можно уйти по делам
 
-## ✨ Что ещё умеет
+## 🖼 Как это выглядит
 
 ### ✂️ Вырезать лишнее
 
