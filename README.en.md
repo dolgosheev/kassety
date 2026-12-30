@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > On first launch the Mac will say it cannot verify the app. That is expected: open **System Settings → Privacy & Security**, scroll down and press **“Open Anyway”**
 
-### ⚙️ Installing ffmpeg
+### 🔧 Installing ffmpeg
 
 1. Open the Terminal app: press <kbd>⌘</kbd> + <kbd>Space</kbd>, type “Terminal”, press <kbd>Enter</kbd>
 2. Copy this line, paste it into Terminal and press <kbd>Enter</kbd>. It installs Homebrew, a catalog of free programs for the Mac
