@@ -10,6 +10,7 @@
 <img src="https://img.shields.io/badge/Mac-Apple_Silicon_%D0%B8_Intel-8250df" alt="Mac: Apple Silicon и Intel">
 <img src="https://img.shields.io/badge/%D1%8F%D0%B7%D1%8B%D0%BA-%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9_%C2%B7_English_%C2%B7_%E4%B8%AD%E6%96%87-2da44e" alt="язык: русский · English · 中文">
 <img src="https://img.shields.io/github/v/release/dolgosheev/kassety?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=ffcc33" alt="версия">
+<a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-d1242f" alt="лицензия: MIT"></a>
 
 **Русский** · [English](README.en.md)
 
@@ -26,6 +27,7 @@
 - 🏷 Подписывает запись: когда снято, где и кто в кадре
 - 🔄 Меняет формат и уменьшает файл
 - 🌍 Работает на русском, английском и китайском
+- 🆓 Бесплатная, с открытым кодом
 
 ## 🧰 Что нужно
 
@@ -121,6 +123,10 @@
 
 > [!NOTE]
 > Программа проверена на Mac с процессором Apple и адаптером, который Mac называет «USB2.0 PC CAMERA». На Mac с Intel и на других адаптерах она должна работать, но ещё не проверялась. Если что-то пошло не так — напишите в [Issues](../../issues)
+
+## 📄 Лицензия
+
+[MIT](LICENSE): программу и её код можно свободно использовать, менять и распространять
 
 <details>
 <summary><b>🛠 Для разработчиков</b></summary>

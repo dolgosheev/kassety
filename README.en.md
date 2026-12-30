@@ -10,6 +10,7 @@
 <img src="https://img.shields.io/badge/Mac-Apple_Silicon_and_Intel-8250df" alt="Mac: Apple Silicon and Intel">
 <img src="https://img.shields.io/badge/language-English_%C2%B7_%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9_%C2%B7_%E4%B8%AD%E6%96%87-2da44e" alt="language: English · русский · 中文">
 <img src="https://img.shields.io/github/v/release/dolgosheev/kassety?label=version&color=ffcc33" alt="version">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-d1242f" alt="license: MIT"></a>
 
 [Русский](README.md) · **English**
 
@@ -26,6 +27,7 @@
 - 🏷 Labels a recording: when it was shot, where, and who is in the frame
 - 🔄 Changes the format and shrinks the file
 - 🌍 Works in English, Russian and Chinese
+- 🆓 Free and open source
 
 ## 🧰 What you need
 
@@ -121,6 +123,10 @@ English, Russian and Chinese. One button at the bottom of the window switches th
 
 > [!NOTE]
 > The app has been tested on a Mac with an Apple chip and an adapter the Mac calls “USB2.0 PC CAMERA”. On Intel Macs and with other adapters it should work but has not been tested yet. If something goes wrong, please open an [Issue](../../issues)
+
+## 📄 License
+
+[MIT](LICENSE): you are free to use, change and share the app and its code
 
 <details>
 <summary><b>🛠 For developers</b></summary>
