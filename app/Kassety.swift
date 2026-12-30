@@ -497,6 +497,9 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     @Published var mics: [Source] = []
     @Published var camUID = ""
     @Published var micUID = ""
+    /// Что отмечено в окне выбора: выбор виден сразу, даже пока адаптер не подключён
+    @Published var camMark = ""
+    @Published var micMark = ""
     @Published var sourceOpen = false
     private var linkNo = 0 // растёт при каждом переподключении: старый отложенный «готов» не должен сработать
     /// Что мешает записи. Хранится замыканием, чтобы текст менялся вместе с языком
@@ -654,16 +657,22 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         (d.cams.map { c in Source(id: c.uniqueID, name: c.localizedName, linked: c.linkedDevices.map(\.uniqueID)) }, d.mics.map { Source(id: $0.uniqueID, name: $0.localizedName) })
     }
     /// Обновить списки в окне выбора, не трогая идущий захват
-    func rescan() { sessionQ.async { let l = Engine.lists(Engine.devices()); DispatchQueue.main.async { self.cams = l.cams; self.mics = l.mics } } }
+    func rescan() { sessionQ.async { let l = Engine.lists(Engine.devices()); DispatchQueue.main.async { self.show(l) } } }
+    /// Списки и отметки в окне выбора: отмечено то, что будет записываться при нынешнем выборе
+    private func show(_ l: (cams: [Source], mics: [Source])) {
+        let cam = Sources.cam(l.cams, saved: store.string(forKey: "cam")), saved = store.string(forKey: "mic")
+        cams = l.cams; mics = l.mics; camMark = cam?.id ?? ""
+        micMark = (cam.flatMap { Sources.mic(l.mics, for: $0, saved: saved) } ?? l.mics.first { $0.id == saved })?.id ?? ""
+    }
     func openSource() { guard !recording, !finishing else { return }; rescan(); sourceOpen = true }
     func pick(cam id: String) {
-        guard !recording, !finishing, id != camUID else { return }
+        guard !recording, !finishing, id != camMark else { return }
         store.set(id, forKey: "cam"); store.removeObject(forKey: "mic") // звук к новому устройству подбирается заново
-        relink()
+        camMark = id; micMark = ""; relink()
     }
     func pick(mic id: String) {
-        guard !recording, !finishing, id != micUID else { return }
-        store.set(id, forKey: "mic"); relink()
+        guard !recording, !finishing, id != micMark else { return }
+        store.set(id, forKey: "mic"); micMark = id; relink()
     }
     private func relink() { linkNo += 1; ready = false; issue = { T("Переключаю устройство…") }; connect() }
     func connect() {
@@ -671,7 +680,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             let found = Engine.devices(), l = Engine.lists(found)
             let camS = Sources.cam(l.cams, saved: store.string(forKey: "cam"))
             let micS = camS.flatMap { Sources.mic(l.mics, for: $0, saved: store.string(forKey: "mic")) }
-            DispatchQueue.main.async { self.cams = l.cams; self.mics = l.mics }
+            DispatchQueue.main.async { self.show(l) }
             guard let cam = found.cams.first(where: { $0.uniqueID == camS?.id }) else {
                 DispatchQueue.main.async { self.ready = false; self.issue = { T("Адаптер не найден, подключите его по USB") } }; return
             }
@@ -1687,8 +1696,8 @@ struct SourceSheet: View {
             Color.black.opacity(0.6)
             VStack(alignment: .leading, spacing: 16) {
                 Label(T("Откуда записывать"), systemImage: "cable.connector").font(.title3.weight(.semibold))
-                list(T("Картинка"), "video", e.cams, e.camUID, T("Устройств захвата не видно, подключите адаптер по USB")) { e.pick(cam: $0) }
-                list(T("Звук"), "waveform", e.mics, e.micUID, T("Источников звука не видно")) { e.pick(mic: $0) }
+                list(T("Картинка"), "video", e.cams, e.camMark, T("Устройств захвата не видно, подключите адаптер по USB")) { e.pick(cam: $0) }
+                list(T("Звук"), "waveform", e.mics, e.micMark, T("Источников звука не видно")) { e.pick(mic: $0) }
                 Text(T("Выбор запоминается. Звук берите у того же адаптера, что и картинку")).font(.callout).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 12) {
                     if !e.ready, !e.cams.isEmpty { Text(e.problem).font(.callout).foregroundStyle(.orange).lineLimit(2) }
@@ -2547,8 +2556,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
             at(2) { print("ffmpeg:", Engine.ffmpeg, "| нет инструментов:", self.engine.noTools, "| готов:", self.engine.ready, "|", self.engine.problem, "| настоящие устройства:", self.engine.cams.map(\.name), self.engine.mics.map(\.name))
                 snap("ui-source-main"); self.engine.openTrim(); print("обрезка:", self.engine.pick == nil ? "не открылась, «\(self.engine.toast?.text ?? "-")»" : "открылась"); self.engine.pick = nil; self.engine.toast = nil
                 self.engine.openSource() }
-            at(2.6) { snap("ui-source-real"); self.engine.cams = [a, b]; self.engine.mics = mics; self.engine.camUID = "c1"; self.engine.micUID = "m2" }
-            at(3) { snap("ui-source"); self.engine.pick(mic: "m1"); print("выбран звук:", store.string(forKey: "cam") ?? "-", store.string(forKey: "mic") ?? "-", "|", self.engine.problem)
+            at(2.6) { snap("ui-source-real"); if let m = self.engine.mics.last { self.engine.pick(mic: m.id); print("звук без адаптера:", m.name, "| отмечен:", self.engine.micMark == m.id, "| запомнен:", store.string(forKey: "mic") == m.id) } }
+            at(2.9) { print("после поиска отметка на месте:", !self.engine.micMark.isEmpty, "|", self.engine.problem); snap("ui-source-picked"); store.removeObject(forKey: "mic")
+                self.engine.cams = [a, b]; self.engine.mics = mics; self.engine.camMark = "c1"; self.engine.micMark = "m2" }
+            at(3.2) { snap("ui-source"); self.engine.pick(mic: "m1"); print("выбран звук:", store.string(forKey: "cam") ?? "-", store.string(forKey: "mic") ?? "-", "|", self.engine.problem)
                 self.engine.pick(cam: "c2"); print("выбрана картинка:", store.string(forKey: "cam") ?? "-", store.string(forKey: "mic") ?? "-") }
             at(4.5) { print("после поиска:", self.engine.problem, "| готов:", self.engine.ready); self.engine.sourceOpen = false; self.engine.camUID = "c1"; self.engine.micUID = "" ; self.engine.issue = { T("Выберите, откуда брать звук") } }
             at(5) { snap("ui-source-nosound"); store.removeObject(forKey: "cam"); store.removeObject(forKey: "mic"); fflush(stdout); exit(0) }
