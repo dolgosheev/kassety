@@ -5,6 +5,53 @@ import CoreAudio
 
 let debug = ProcessInfo.processInfo.environment["VHS_SELFTEST"] != nil
 let store = debug ? UserDefaults(suiteName: "local.kassety.selftest")! : UserDefaults.standard
+/// Язык интерфейса. Русский текст в коде служит ключом; переводы лежат в lang/en.json и lang/zh.json внутри приложения
+enum Lang: String, CaseIterable {
+    case ru, en, zh
+    var title: String { self == .ru ? "Русский" : self == .en ? "English" : "中文" }
+    static let tables: [Lang: [String: String]] = {
+        var t: [Lang: [String: String]] = [:]
+        for l in [Lang.en, .zh] {
+            if let u = Bundle.main.url(forResource: l.rawValue, withExtension: "json", subdirectory: "lang"), let d = try? Data(contentsOf: u),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: String] { t[l] = j }
+        }
+        return t
+    }()
+    /// Выбранный язык; при первом запуске берём язык системы, в самопроверке русский или VHS_LANG
+    static var current: Lang = {
+        if debug { return Lang(rawValue: ProcessInfo.processInfo.environment["VHS_LANG"] ?? "ru") ?? .ru }
+        if let s = store.string(forKey: "lang"), let l = Lang(rawValue: s) { return l }
+        let sys = Locale.preferredLanguages.first ?? "en"
+        return sys.hasPrefix("ru") ? .ru : sys.hasPrefix("zh") ? .zh : .en
+    }()
+    static func text(_ key: String, _ l: Lang = current) -> String { tables[l]?[key] ?? key }
+    /// Одна и та же подпись на всех языках: чтобы читать сведения из файла, записанного при другом языке
+    static func variants(_ key: String) -> [String] { allCases.map { text(key, $0) } }
+}
+/// Строка интерфейса: текст остаётся ключом, вставки подставляются в перевод по порядку или по номеру (%1$@)
+struct Loc: ExpressibleByStringInterpolation {
+    var key: String, args: [String] = []
+    init(stringLiteral v: String) { key = v }
+    init(stringInterpolation v: StringInterpolation) { key = v.key; args = v.args }
+    struct StringInterpolation: StringInterpolationProtocol {
+        var key = "", args: [String] = []
+        init(literalCapacity: Int, interpolationCount: Int) {}
+        mutating func appendLiteral(_ l: String) { key += l }
+        mutating func appendInterpolation<V>(_ v: V) { key += "%@"; args.append("\(v)") }
+    }
+}
+func T(_ l: Loc) -> String {
+    var s = Lang.text(l.key)
+    if l.args.isEmpty { return s }
+    for (i, a) in l.args.enumerated() { s = s.replacingOccurrences(of: "%\(i + 1)$@", with: a) }
+    var out = "", rest = Substring(s), i = 0
+    while i < l.args.count, let r = rest.range(of: "%@") { out += rest[..<r.lowerBound] + l.args[i]; rest = rest[r.upperBound...]; i += 1 }
+    return out + rest
+}
+extension String {
+    /// Десятичная запятая по-русски, точка в остальных языках
+    var localDecimal: String { Lang.current == .ru ? replacingOccurrences(of: ".", with: ",") : self }
+}
 enum Signal { case waiting, blue, ok }
 struct Stats { var elapsed = 0.0, lost = 0, gaps = 0, peak = -90.0, signal = Signal.waiting }
 struct Toast: Identifiable, Equatable { let id = UUID(); let text: String; let error: Bool }
@@ -78,11 +125,11 @@ struct Info: Codable, Equatable {
     }
     /// Год обязателен; месяц числом или словом («май», «мая», «сент.»), день по желанию
     var when: (y: Int, m: Int?, d: Int?)? {
-        let months = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+        let months = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"], english = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
         var y: Int?, m: Int?, d: Int?, nums: [Int] = [], yearFirst = false
         for (i, t) in date.lowercased().split(whereSeparator: { " .,-/".contains($0) }).enumerated() {
             if let n = Int(t) { if t.count == 4, (1800...2100).contains(n), y == nil { y = n; yearFirst = i == 0 } else { nums.append(n) } }
-            else if let k = months.firstIndex(where: { t.hasPrefix($0) }) { m = k + 1 }
+            else if let k = months.firstIndex(where: { t.hasPrefix($0) }) ?? english.firstIndex(where: { t.hasPrefix($0) }) { m = k + 1 }
         }
         guard let y else { return nil }
         if m != nil { d = nums.first }
@@ -94,9 +141,9 @@ struct Info: Codable, Equatable {
     }
     var shot: Date? { when.flatMap { Calendar.current.date(from: DateComponents(year: $0.y, month: $0.m ?? 1, day: $0.d ?? 1, hour: 12)) } }
     /// Текст для поля «Комментарии» в свойствах Finder
-    var comment: String { [[date, place].filter { !$0.isEmpty }.joined(separator: " · "), people.isEmpty ? "" : "В кадре: \(people)", note].filter { !$0.isEmpty }.joined(separator: "\n") }
+    var comment: String { [[date, place].filter { !$0.isEmpty }.joined(separator: " · "), people.isEmpty ? "" : T("В кадре: ") + people, note].filter { !$0.isEmpty }.joined(separator: "\n") }
     func args(_ title: String, _ ext: String = "mp4") -> [String] {
-        let about = [place.isEmpty ? "" : "Место: \(place)", people.isEmpty ? "" : "В кадре: \(people)", note].filter { !$0.isEmpty }.joined(separator: "\n")
+        let about = [place.isEmpty ? "" : T("Место: ") + place, people.isEmpty ? "" : T("В кадре: ") + people, note].filter { !$0.isEmpty }.joined(separator: "\n")
         var a = ["-metadata", "title=\(title)", "-metadata", "date=\(isoDate)", "-metadata", "description=\(about)", "-metadata", "keywords=\(words.joined(separator: ", "))"]
         if ext == "avi" { a += ["-metadata", "comment=\(about)", "-metadata", "IKEY=\(words.joined(separator: ", "))"] } // других полей у AVI нет
         // дата создания: по ней фотоархивы ставят ролик на своё место
@@ -112,7 +159,9 @@ struct Info: Codable, Equatable {
         func about(_ v: String) {
             var rest: [String] = []
             for l in v.components(separatedBy: "\n") {
-                if rest.isEmpty, l.hasPrefix("Место: ") { i.place = String(l.dropFirst(7)) } else if rest.isEmpty, l.hasPrefix("В кадре: ") { i.people = String(l.dropFirst(9)) } else { rest.append(l) }
+                // подпись могла быть записана при другом языке интерфейса
+                if rest.isEmpty, let p = Lang.variants("Место: ").first(where: { l.hasPrefix($0) }) { i.place = String(l.dropFirst(p.count)) }
+                else if rest.isEmpty, let p = Lang.variants("В кадре: ").first(where: { l.hasPrefix($0) }) { i.people = String(l.dropFirst(p.count)) } else { rest.append(l) }
             }
             i.note = rest.joined(separator: "\n")
         }
@@ -163,7 +212,7 @@ struct Info: Codable, Equatable {
 }
 /// Ранее введённые значения, чтобы выбирать, а не печатать
 enum Memory {
-    static let presets = ["Семья", "Дети", "День рождения", "Праздник", "Новый год", "Свадьба", "Школа", "Отпуск", "Дача", "Друзья"]
+    static var presets: [String] { [T("Семья"), T("Дети"), T("День рождения"), T("Праздник"), T("Новый год"), T("Свадьба"), T("Школа"), T("Отпуск"), T("Дача"), T("Друзья")] }
     static func list(_ k: String) -> [String] { store.stringArray(forKey: "memory." + k) ?? [] }
     static func add(_ i: Info) {
         for (k, v) in [("place", Info.split(i.place)), ("people", Info.split(i.people)), ("tags", i.tags.filter { !presets.contains($0) })] where !v.isEmpty {
@@ -187,13 +236,13 @@ enum Media {
         var rate: String {
             guard length > 1, bytes > 0 else { return "" }
             let v = Double(bytes) / 1e6 / (length / 60)
-            return (v >= 10 ? String(format: "%.0f", v) : String(format: "%.1f", v).replacingOccurrences(of: ".", with: ",")) + " МБ/мин"
+            return (v >= 10 ? String(format: "%.0f", v) : String(format: "%.1f", v).localDecimal) + T(" МБ/мин")
         }
         var line: String { [label, rate].filter { !$0.isEmpty }.joined(separator: " · ") }
     }
     static func sizeText(_ bytes: Double) -> String {
-        bytes >= 1e9 ? String(format: "%.1f", bytes / 1e9).replacingOccurrences(of: ".", with: ",") + " ГБ"
-            : bytes >= 1e7 ? String(format: "%.0f МБ", bytes / 1e6) : String(format: "%.1f МБ", bytes / 1e6).replacingOccurrences(of: ".", with: ",")
+        bytes >= 1e9 ? String(format: "%.1f", bytes / 1e9).localDecimal + T(" ГБ")
+            : bytes >= 1e7 ? String(format: T("%.0f МБ"), bytes / 1e6) : String(format: T("%.1f МБ"), bytes / 1e6).localDecimal
     }
     static func run(_ tool: String, _ args: [String], low: Bool = false) -> Data? {
         let p = Process(), pipe = Pipe(); p.executableURL = URL(fileURLWithPath: tool); p.arguments = args
@@ -307,9 +356,9 @@ enum Quality: String, CaseIterable, Identifiable {
     case high, medium, low
     var id: String { rawValue }
     var step: Int { self == .high ? 0 : self == .medium ? 1 : 2 }
-    var title: String { ["Высокое", "Среднее", "Экономное"][step] }
-    var about: String { ["Как при записи, файл самый большой", "Файл заметно меньше, картинка чуть мягче", "Самый маленький файл, на картинке видны следы сжатия"][step] }
-    var suffix: String { ["", " среднее", " экономное"][step] } // пометка в имени копии
+    var title: String { [T("Высокое"), T("Среднее"), T("Экономное")][step] }
+    var about: String { [T("Как при записи, файл самый большой"), T("Файл заметно меньше, картинка чуть мягче"), T("Самый маленький файл, на картинке видны следы сжатия")][step] }
+    var suffix: String { ["", T(" среднее"), T(" экономное")][step] } // пометка в имени копии
 }
 
 enum VideoFormat: String, CaseIterable, Identifiable {
@@ -318,10 +367,10 @@ enum VideoFormat: String, CaseIterable, Identifiable {
     var title: String { switch self { case .h264: "MP4, H.264"; case .h265: "MP4, H.265 (HEVC)"; case .mkv: "MKV"; case .avi: "AVI" } }
     var about: String {
         switch self {
-        case .h264: "Открывается на любом устройстве. Обычный формат «Кассет»"
-        case .h265: "Файл примерно вдвое меньше при том же качестве. Для iPhone, новых телевизоров и компьютеров"
-        case .mkv: "Картинка и звук переносятся как есть, качество то же. Для компьютера и медиаплееров"
-        case .avi: "Для старых DVD-плееров и телевизоров с USB. Качество немного ниже"
+        case .h264: T("Открывается на любом устройстве. Обычный формат «Кассет»")
+        case .h265: T("Файл примерно вдвое меньше при том же качестве. Для iPhone, новых телевизоров и компьютеров")
+        case .mkv: T("Картинка и звук переносятся как есть, качество то же. Для компьютера и медиаплееров")
+        case .avi: T("Для старых DVD-плееров и телевизоров с USB. Качество немного ниже")
         }
     }
     var ext: String { self == .mkv ? "mkv" : self == .avi ? "avi" : "mp4" }
@@ -349,8 +398,8 @@ struct Job {
     var info = Info(), old: Info? = nil // old задан, когда меняем сведения в готовом файле
     var copy = false, hevc = false, quality = Quality.high // смена формата без повторного сжатия; hevc: картинка в H.265
     var format: VideoFormat? = nil, replaces: URL? = nil // смена формата; replaces уходит в Корзину после проверки нового файла
-    var done: String { (old != nil ? "Сведения сохранены: " : format != nil ? "Формат изменён: " : "MP4 готов: ") + out.lastPathComponent }
-    var label: String { (old != nil ? "Записываю сведения" : format != nil ? "Меняю формат" : "Готовлю MP4") + " «\(out.deletingPathExtension().lastPathComponent)»" }
+    var done: String { (old != nil ? T("Сведения сохранены: ") : format != nil ? T("Формат изменён: ") : T("MP4 готов: ")) + out.lastPathComponent }
+    var label: String { (old != nil ? T("Записываю сведения") : format != nil ? T("Меняю формат") : T("Готовлю MP4")) + " «\(out.deletingPathExtension().lastPathComponent)»" }
     /// Аргументы ffmpeg до имени выходного файла. list: файл со списком частей
     func args(_ list: URL) -> [String] {
         if old != nil { return ["-i", src.path, "-map", "0", "-ignore_unknown", "-c", "copy"] }
@@ -397,14 +446,16 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
 
     @Published var ready = false
-    @Published var problem = "Ищу адаптер…"
+    /// Что мешает записи. Хранится замыканием, чтобы текст менялся вместе с языком
+    @Published var issue: () -> String = { T("Ищу адаптер…") }
+    var problem: String { issue() }
     @Published var recording = false
     @Published var finishing = false
     @Published var stats = Stats()
     @Published var toast: Toast?
     @Published var name = ""
     /// Папка по умолчанию: «Фильмы › Кассеты» в домашней папке
-    static let defaultFolder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/Кассеты")
+    static let defaultFolder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies").appendingPathComponent(T("Кассеты"))
     @Published var folder = Engine.defaultFolder
     // Автостоп: 0 выключен, больше нуля готовое время в секундах, меньше нуля своё время из двух полей
     @Published var stopChoice = store.double(forKey: "stop.choice") { didSet { store.set(stopChoice, forKey: "stop.choice") } }
@@ -432,17 +483,26 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     /// Вопрос перед тем, как бросить несохранённую работу
     struct Leave { let title: String, text: String, button: String, go: () -> Void }
     @Published var leaving: Leave?
+    @Published var lang = Lang.current {
+        didSet {
+            let auto = !recording && name == freeName() // название по умолчанию переводим вместе с интерфейсом
+            Lang.current = lang; if !debug { store.set(lang.rawValue, forKey: "lang") }
+            if auto { name = freeName() }
+            onLang?()
+        }
+    }
+    var onLang: (() -> Void)?
     /// Несохранённая работа на открытом экране: что пропадёт, если его закрыть
     var unsaved: (title: String, text: String)? {
         if let t = trim, !t.marks.isEmpty {
-            return ("Обрезка ещё не сохранена", "Разрезы на записи «\(t.file.deletingPathExtension().lastPathComponent)» пропадут" + (t.saved.isEmpty ? "" : ". Куски, сохранённые отдельными видео, останутся"))
+            return (T("Обрезка ещё не сохранена"), T("Разрезы на записи «\(t.file.deletingPathExtension().lastPathComponent)» пропадут") + (t.saved.isEmpty ? "" : T(". Куски, сохранённые отдельными видео, останутся")))
         }
-        if let ed = editor, ed.changed { return ("Сведения ещё не сохранены", "Изменения в сведениях о записи «\(ed.file.deletingPathExtension().lastPathComponent)» пропадут") }
-        if let m = merge, m.chosen.count > 1 { return ("Склейка ещё не сохранена", "Выбранные записи и их порядок пропадут") }
+        if let ed = editor, ed.changed { return (T("Сведения ещё не сохранены"), T("Изменения в сведениях о записи «\(ed.file.deletingPathExtension().lastPathComponent)» пропадут")) }
+        if let m = merge, m.chosen.count > 1 { return (T("Склейка ещё не сохранена"), T("Выбранные записи и их порядок пропадут")) }
         return nil
     }
     /// Уйти с экрана; если на нём несохранённая работа, сначала спросить
-    func leave(_ button: String = "Закрыть без сохранения", _ go: @escaping () -> Void) {
+    func leave(_ button: String = T("Закрыть без сохранения"), _ go: @escaping () -> Void) {
         guard let u = unsaved else { return go() }
         trim?.pause(); editor?.pause()
         leaving = Leave(title: u.title, text: u.text, button: button, go: go)
@@ -459,14 +519,14 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         var n = clean(a.name)
         if n.lowercased().hasSuffix("." + a.ext) { n = String(n.dropLast(a.ext.count + 1)) }
         let out = a.dir.appendingPathComponent(n + "." + a.ext)
-        if n.isEmpty || n.hasPrefix(".") { a.problem = "Введите название" }
-        else if FileManager.default.fileExists(atPath: out.path) || busyNames.contains(out.path) { a.problem = "Файл «\(out.lastPathComponent)» уже есть, выберите другое название" }
+        if n.isEmpty || n.hasPrefix(".") { a.problem = T("Введите название") }
+        else if FileManager.default.fileExists(atPath: out.path) || busyNames.contains(out.path) { a.problem = T("Файл «\(out.lastPathComponent)» уже есть, выберите другое название") }
         else { naming = nil; a.action(out); return nil }
         return a.problem
     }
     func chooseFolder() {
         guard !recording else { return }
-        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true; p.directoryURL = folder; p.prompt = "Выбрать"; p.message = "Папка, куда сохраняются записи"
+        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true; p.directoryURL = folder; p.prompt = T("Выбрать"); p.message = T("Папка, куда сохраняются записи")
         if p.runModal() == .OK, let u = p.url { folder = u; store.set(u.path, forKey: "folder"); refreshSpace() }
     }
     func showFiles() { if let f = lastFile { NSWorkspace.shared.activateFileViewerSelecting([f]) } else { NSWorkspace.shared.open(folder) } }
@@ -495,23 +555,26 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             var dir: ObjCBool = false
             if FileManager.default.fileExists(atPath: saved, isDirectory: &dir), dir.boolValue { folder = URL(fileURLWithPath: saved) } else { lost = URL(fileURLWithPath: saved) }
         }
-        if folder == Engine.defaultFolder { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
-        if let lost { DispatchQueue.main.async { self.say("Папка «\(placeText(lost))» недоступна, записи пойдут в «\(placeText(self.folder))»", error: true) } }
+        if folder == Engine.defaultFolder {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if !debug, lost == nil { store.set(folder.path, forKey: "folder") } // чтобы папка не менялась вместе с языком
+        }
+        if let lost { DispatchQueue.main.async { self.say(T("Папка «\(placeText(lost))» недоступна, записи пойдут в «\(placeText(self.folder))»"), error: true) } }
         name = freeName(); refreshSpace()
         let nc = NotificationCenter.default
         nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let d = n.object as? AVCaptureDevice, d.uniqueID == self.camUID || d.uniqueID == self.micUID else { return }
-            self.ready = false; self.problem = "Адаптер отключён, подключите его снова"
-            if self.recording { self.stop("Адаптер отключился, запись остановлена и сохранена", error: true) }
+            self.ready = false; self.issue = { T("Адаптер отключён, подключите его снова") }
+            if self.recording { self.stop(T("Адаптер отключился, запись остановлена и сохранена"), error: true) }
         }
         nc.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if self?.ready == false { self?.connect() } }
         }
         nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] n in
             guard let self else { return }
-            let e = (n.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "неизвестная ошибка"
-            self.ready = false; self.problem = "Захват прервался: \(e)"
-            if self.recording { self.stop("Захват прервался, запись остановлена и сохранена", error: true) }
+            let e = (n.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? T("неизвестная ошибка")
+            self.ready = false; self.issue = { T("Захват прервался: \(e)") }
+            if self.recording { self.stop(T("Захват прервался, запись остановлена и сохранена"), error: true) }
         }
         timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common)
@@ -519,7 +582,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             AVCaptureDevice.requestAccess(for: .audio) { a in
                 DispatchQueue.main.async {
                     if v && a { self.connect() } else {
-                        self.problem = "Нет доступа к \(v ? "микрофону" : "камере"): включите «Кассеты» в Системных настройках → Конфиденциальность и безопасность"
+                        self.issue = { T("Нет доступа к \(v ? T("микрофону") : T("камере")): включите «Кассеты» в Системных настройках → Конфиденциальность и безопасность") }
                     }
                 }
             }
@@ -532,7 +595,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             let found = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .microphone], mediaType: nil, position: .unspecified).devices
             guard let cam = found.first(where: { $0.localizedName == "USB2.0 PC CAMERA" && $0.hasMediaType(.video) }),
                   let mic = found.first(where: { $0.localizedName == "USB2.0 MIC" }) else {
-                DispatchQueue.main.async { self.problem = "Адаптер не найден, подключите его по USB" }; return
+                DispatchQueue.main.async { self.issue = { T("Адаптер не найден, подключите его по USB") } }; return
             }
             do {
                 session.beginConfiguration()
@@ -546,7 +609,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
                 session.addInput(try AVCaptureDeviceInput(device: cam)); session.addInput(try AVCaptureDeviceInput(device: mic))
                 for o in [vo, ao, speaker] as [AVCaptureOutput] where session.canAddOutput(o) { session.addOutput(o) }
             } catch {
-                DispatchQueue.main.async { self.problem = "Адаптер не открылся: \(error.localizedDescription)" }; return
+                DispatchQueue.main.async { self.issue = { T("Адаптер не открылся: \(error.localizedDescription)") } }; return
             }
             if (try? cam.lockForConfiguration()) != nil {
                 if let r = cam.activeFormat.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
@@ -558,9 +621,9 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             q.async { self.clock = clk; self.signal = .waiting; self.shift = 0; self.lags = [] }
             DispatchQueue.main.async {
                 self.camUID = cam.uniqueID; self.micUID = mic.uniqueID
-                self.problem = clk == nil ? "Захват не запустился" : "Настраиваю звук…"
+                self.issue = { clk == nil ? T("Захват не запустился") : T("Настраиваю звук…") }
                 // запись разрешаем, когда заминка адаптера уже позади и сдвиг измерен
-                if clk != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if self.camUID == cam.uniqueID, self.session.isRunning { self.ready = true; self.problem = "" } } }
+                if clk != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if self.camUID == cam.uniqueID, self.session.isRunning { self.ready = true; self.issue = { "" } } } }
                 self.volume = self.volume; self.applyGain()
             }
         }
@@ -571,7 +634,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
         let e = withUnsafeMutablePointer(to: &uid) { AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, UInt32(MemoryLayout<CFString>.size), $0, &n, &id) }
         var v = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeDecibels, mScope: kAudioDevicePropertyScopeInput, mElement: 1)
-        if e != noErr || id == 0 || AudioObjectSetPropertyData(id, &v, 0, nil, 4, &g) != noErr { say("Усиление звука не выставилось", error: true) }
+        if e != noErr || id == 0 || AudioObjectSetPropertyData(id, &v, 0, nil, 4, &g) != noErr { say(T("Усиление звука не выставилось"), error: true) }
     }
 
     // MARK: поток кадров
@@ -626,22 +689,22 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     // MARK: запись
     private func file(_ n: String, _ ext: String) -> URL { folder.appendingPathComponent(n + "." + ext) }
     private func taken(_ n: String) -> Bool { ["mov", "mp4"].contains { FileManager.default.fileExists(atPath: file(n, $0).path) } }
-    private func freeName() -> String { var i = 1; while taken("Кассета \(i)") { i += 1 }; return "Кассета \(i)" }
+    private func freeName() -> String { var i = 1; while taken(T("Кассета \(i)")) { i += 1 }; return T("Кассета \(i)") }
     func start() {
         guard ready, !recording, !finishing else { return }
         let n = clean(name)
-        if n.isEmpty || n.hasPrefix(".") { return say("Введите название кассеты", error: true) }
+        if n.isEmpty || n.hasPrefix(".") { return say(T("Введите название кассеты"), error: true) }
         var dir: ObjCBool = false
-        if !FileManager.default.fileExists(atPath: folder.path, isDirectory: &dir) || !dir.boolValue { return say("Папка недоступна, проверьте диск или выберите другую", error: true) }
-        if taken(n) { return say("Файл «\(n)» уже есть, выберите другое название", error: true) }
+        if !FileManager.default.fileExists(atPath: folder.path, isDirectory: &dir) || !dir.boolValue { return say(T("Папка недоступна, проверьте диск или выберите другую"), error: true) }
+        if taken(n) { return say(T("Файл «\(n)» уже есть, выберите другое название"), error: true) }
         refreshSpace()
-        if freeGB < 5 { return say("На диске меньше 5 ГБ, освободите место", error: true) }
+        if freeGB < 5 { return say(T("На диске меньше 5 ГБ, освободите место"), error: true) }
         do {
             let t = try Take(file(n, "mov"))
             q.async { self.take = t }
             recording = true; stats = Stats(); toast = nil
-            awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Запись кассеты")
-        } catch { say("Файл не создаётся: \(error.localizedDescription)", error: true) }
+            awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: T("Запись кассеты"))
+        } catch { say(T("Файл не создаётся: \(error.localizedDescription)"), error: true) }
     }
     func stop(_ why: String? = nil, error: Bool = false) {
         guard recording, !finishing else { return }
@@ -650,14 +713,14 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             guard let t = take else { return }
             take = nil
             guard t.start != nil, t.writer.status == .writing else {
-                let e = t.writer.error?.localizedDescription ?? "от адаптера не пришло ни одного кадра"
+                let e = t.writer.error?.localizedDescription ?? T("от адаптера не пришло ни одного кадра")
                 if t.start == nil { t.writer.cancelWriting() }
-                DispatchQueue.main.async { self.done(nil, "Запись не сохранилась: \(e)", true) }; return
+                DispatchQueue.main.async { self.done(nil, T("Запись не сохранилась: \(e)"), true) }; return
             }
             t.vIn.markAsFinished(); t.aIn.markAsFinished()
             t.writer.finishWriting {
                 let ok = t.writer.status == .completed, e = t.writer.error?.localizedDescription ?? "?"
-                DispatchQueue.main.async { ok ? self.done(t.url, why ?? "Сохранено: \(t.url.lastPathComponent)", error) : self.done(nil, "Файл не закрылся: \(e)", true) }
+                DispatchQueue.main.async { ok ? self.done(t.url, why ?? T("Сохранено: \(t.url.lastPathComponent)"), error) : self.done(nil, T("Файл не закрылся: \(e)"), true) }
             }
         }
     }
@@ -686,9 +749,9 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
                 if !live { s.elapsed = self.stats.elapsed; s.lost = self.stats.lost; s.gaps = self.stats.gaps }
                 self.stats = s
                 guard self.recording, !self.finishing, live else { return }
-                if let failed { self.stop("Запись прервалась: \(failed)", error: true) }
-                else if self.stopAfter > 0, s.elapsed >= self.stopAfter { self.stop("Время вышло, запись сохранена") }
-                else if self.freeGB < 1 { self.stop("Место на диске закончилось, запись сохранена", error: true) }
+                if let failed { self.stop(T("Запись прервалась: \(failed)"), error: true) }
+                else if self.stopAfter > 0, s.elapsed >= self.stopAfter { self.stop(T("Время вышло, запись сохранена")) }
+                else if self.freeGB < 1 { self.stop(T("Место на диске закончилось, запись сохранена"), error: true) }
             }
         }
     }
@@ -708,9 +771,9 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     var busy: Bool { converting != nil }
     var idle: Bool { !recording && !finishing && !busy }
     var left: String { // остаток по средней скорости
-        guard let c = converting, c.part > 0.03 else { return "считаю время" }
+        guard let c = converting, c.part > 0.03 else { return T("считаю время") }
         let s = Date().timeIntervalSince(mp4Start) * (1 - c.part) / c.part
-        return s < 60 ? "осталось меньше минуты" : "осталось около \(Int((s / 60).rounded(.up))) мин"
+        return s < 60 ? T("осталось меньше минуты") : T("осталось около \(Int((s / 60).rounded(.up))) мин")
     }
     private func whole(_ u: URL, _ sec: Double) -> Job {
         let i = store.data(forKey: "info:" + u.path).flatMap { try? JSONDecoder().decode(Info.self, from: $0) } ?? Info()
@@ -720,7 +783,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     func openInfo() {
         guard !recording, !finishing else { return }
         let ready = readyFiles()
-        guard !ready.isEmpty else { return say("В папке пока нет готовых записей", error: true) }
+        guard !ready.isEmpty else { return say(T("В папке пока нет готовых записей"), error: true) }
         toast = nil; editor = InfoEditor(ready, volume: Float(volume))
         sessionQ.async { self.speaker.volume = 0 } // чтобы магнитофон не мешал слушать запись
     }
@@ -728,10 +791,10 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     func saveInfo() {
         guard let ed = editor else { return }
         let new = ed.form.final(), old = Info.read(ed.file)
-        guard new.filled > 0 || old.filled > 0 else { return say("Заполните хотя бы одно поле") }
-        guard !busyNames.contains(ed.file.path), !jobs.contains(where: { $0.replaces == ed.file }) else { return say("Этот файл уже обрабатывается, подождите", error: true) }
+        guard new.filled > 0 || old.filled > 0 else { return say(T("Заполните хотя бы одно поле")) }
+        guard !busyNames.contains(ed.file.path), !jobs.contains(where: { $0.replaces == ed.file }) else { return say(T("Этот файл уже обрабатывается, подождите"), error: true) }
         refreshSpace()
-        if freeGB < Double((try? ed.file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) / 1e9 + 1 { return say("На диске не хватает места", error: true) }
+        if freeGB < Double((try? ed.file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) / 1e9 + 1 { return say(T("На диске не хватает места"), error: true) }
         Memory.add(new); ed.base = new
         queue.append(Job(src: ed.file, out: ed.file, from: nil, sec: Media.whole(ed.file).length, info: new, old: old)); convertNext()
     }
@@ -749,7 +812,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             DispatchQueue.main.async {
                 if self.finderWarned { return }
                 self.finderWarned = true
-                self.say("Комментарий в свойствах Finder не записан. Разрешите «Кассетам» управлять Finder: Системные настройки → Конфиденциальность и безопасность → Автоматизация", error: true)
+                self.say(T("Комментарий в свойствах Finder не записан. Разрешите «Кассетам» управлять Finder: Системные настройки → Конфиденциальность и безопасность → Автоматизация"), error: true)
             }
         }
         try? p.run()
@@ -758,7 +821,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     func openFormat() {
         guard !recording, !finishing else { return }
         let ready = readyFiles()
-        guard !ready.isEmpty else { return say("В папке пока нет готовых записей", error: true) }
+        guard !ready.isEmpty else { return say(T("В папке пока нет готовых записей"), error: true) }
         toast = nil; formatter = FormatModel(ready)
     }
     private var jobs: [Job] { queue + [jobNow].compactMap { $0 } }
@@ -766,16 +829,16 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     func startFormat() -> String? {
         guard let m = formatter else { return nil }
         let f = m.format, q = m.quality, file = m.file, dir = file.deletingLastPathComponent(), fm = FileManager.default, was = m.facts
-        if m.off(f) { return "Запись уже в этом формате" }
-        if jobs.contains(where: { $0.replaces == file || $0.out == file }) || (m.replace && jobs.contains { $0.src == file }) { return "Эта запись уже обрабатывается, подождите" }
+        if m.off(f) { return T("Запись уже в этом формате") }
+        if jobs.contains(where: { $0.replaces == file || $0.out == file }) || (m.replace && jobs.contains { $0.src == file }) { return T("Эта запись уже обрабатывается, подождите") }
         let sec = was.length
-        guard sec > 0 else { return "Файл не читается" }
+        guard sec > 0 else { return T("Файл не читается") }
         refreshSpace()
-        if freeGB < Double(was.bytes) / 1e9 * 2.2 + 1 { return "На диске не хватает места" }
+        if freeGB < Double(was.bytes) / 1e9 * 2.2 + 1 { return T("На диске не хватает места") }
         let copy = m.copies(f), full = file.deletingPathExtension().lastPathComponent
         var out = dir.appendingPathComponent(full + "." + f.ext)
         if m.replace {
-            if out != file, fm.fileExists(atPath: out.path) || busyNames.contains(out.path) { return "Файл «\(out.lastPathComponent)» уже есть" }
+            if out != file, fm.fileExists(atPath: out.path) || busyNames.contains(out.path) { return T("Файл «\(out.lastPathComponent)» уже есть") }
         } else {
             var name = full
             for s in Quality.allCases.map(\.suffix) + [" H.264", " H.265"] where !s.isEmpty && name.hasSuffix(s) { name = String(name.dropLast(s.count)) }
@@ -788,9 +851,9 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         let src = m.source(f), info = Info.read(file), hevc = was.video == "hevc", old = m.replace ? file : nil
         let go = { (out: URL) in
             self.queue.append(Job(src: src, out: out, from: nil, sec: sec, info: info, copy: copy, hevc: hevc, quality: q, format: f, replaces: old))
-            self.say("Меняю формат, новый файл: «\(out.lastPathComponent)»"); self.convertNext()
+            self.say(T("Меняю формат, новый файл: «\(out.lastPathComponent)»")); self.convertNext()
         }
-        if m.replace { go(out) } else { askName("Название копии", out, go) }
+        if m.replace { go(out) } else { askName(T("Название копии"), out, go) }
         return nil
     }
     /// В Корзину, чтобы ошибку можно было исправить
@@ -826,7 +889,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     /// Запись из любой другой папки
     func openOther() {
         let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = false; p.allowedFileTypes = ["mp4", "m4v", "mov", "mkv", "avi"]
-        p.directoryURL = folder; p.prompt = "Обрезать"; p.message = "Выберите видео, которое нужно обрезать"
+        p.directoryURL = folder; p.prompt = T("Обрезать"); p.message = T("Выберите видео, которое нужно обрезать")
         if p.runModal() == .OK, let u = p.url { startTrim(u) }
     }
     func closeTrim() { trim?.stop(); trim = nil; volume = volume; Media.clearView() }
@@ -834,24 +897,24 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     func openMerge() {
         guard !recording, !finishing else { return }
         let ready = readyFiles()
-        guard ready.count > 1 else { return say("Для склейки нужны хотя бы две готовые записи в папке", error: true) }
-        var i = 1; while taken("Склейка \(i)") || busyNames.contains(file("Склейка \(i)", "mp4").path) { i += 1 }
-        toast = nil; merge = MergeModel(ready, name: "Склейка \(i)")
+        guard ready.count > 1 else { return say(T("Для склейки нужны хотя бы две готовые записи в папке"), error: true) }
+        var i = 1; while taken(T("Склейка \(i)")) || busyNames.contains(file(T("Склейка \(i)"), "mp4").path) { i += 1 }
+        toast = nil; merge = MergeModel(ready, name: T("Склейка \(i)"))
     }
     /// Возвращает текст ошибки или nil, если склейка началась
     func saveMerge() -> String? {
-        guard let m = merge, m.chosen.count > 1 else { return "Выберите хотя бы две записи" }
+        guard let m = merge, m.chosen.count > 1 else { return T("Выберите хотя бы две записи") }
         let n = clean(m.name)
-        if n.isEmpty || n.hasPrefix(".") { return "Введите название" }
+        if n.isEmpty || n.hasPrefix(".") { return T("Введите название") }
         let out = file(n, "mp4")
-        if taken(n) || busyNames.contains(out.path) { return "Файл «\(n)» уже есть, выберите другое название" }
+        if taken(n) || busyNames.contains(out.path) { return T("Файл «\(n)» уже есть, выберите другое название") }
         let info = m.chosen.map(ClipInfo.init)
-        if let bad = info.first(where: { !$0.ok }) { return "«\(bad.url.lastPathComponent)» не подходит: нужны и видео, и звук" }
+        if let bad = info.first(where: { !$0.ok }) { return T("«\(bad.url.lastPathComponent)» не подходит: нужны и видео, и звук") }
         refreshSpace()
-        if freeGB < Double(info.map(\.bytes).reduce(0, +)) / 1e9 * 1.3 + 1 { return "На диске не хватает места" }
+        if freeGB < Double(info.map(\.bytes).reduce(0, +)) / 1e9 * 1.3 + 1 { return T("На диске не хватает места") }
         let same = info.allSatisfy { $0.key == info[0].key }
         queue.append(Job(src: m.chosen[0], out: out, from: nil, sec: info.map(\.length).reduce(0, +), parts: m.chosen, lengths: info.map(\.video), same: same, size: info[0].size, info: Info.join(m.chosen.map(Info.read))))
-        merge = nil; say("Склеиваю записи: \(info.count), файл «\(out.lastPathComponent)»"); convertNext()
+        merge = nil; say(T("Склеиваю записи: \(info.count), файл «\(out.lastPathComponent)»")); convertNext()
         return nil
     }
     private var busyNames: Set<String> { Set((queue + [jobNow].compactMap { $0 }).map(\.out.path)) }
@@ -862,13 +925,13 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         let base = file.deletingPathExtension(), mov = base.appendingPathExtension("mov")
         var i = 1, out: URL
         repeat {
-            out = base.deletingLastPathComponent().appendingPathComponent(base.lastPathComponent + (i == 1 ? " обрезано" : " обрезано \(i)") + ".mp4"); i += 1
+            out = base.deletingLastPathComponent().appendingPathComponent(base.lastPathComponent + (i == 1 ? T(" обрезано") : T(" обрезано \(i)")) + ".mp4"); i += 1
         } while FileManager.default.fileExists(atPath: out.path) || busyNames.contains(out.path)
-        askName("Название обрезанной записи", out) { out in
+        askName(T("Название обрезанной записи"), out) { out in
             // режем из исходной записи, если она есть: так качество не падает от второго сжатия
             let src = FileManager.default.fileExists(atPath: mov.path) ? mov : file
             self.queue.append(Job(src: src, out: out, from: keep[0].lowerBound, sec: left, keep: keep.count > 1 ? keep : [], info: Info.read(file)))
-            self.closeTrim(); self.say("Сохраняю \(clockText(left)) в «\(out.lastPathComponent)»"); self.convertNext()
+            self.closeTrim(); self.say(T("Сохраняю \(clockText(left)) в «\(out.lastPathComponent)»")); self.convertNext()
         }
     }
     /// Кусок под белой линией сохраняем отдельным видео; обрезка остаётся открытой
@@ -880,13 +943,13 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         let base = file.deletingPathExtension(), mov = base.appendingPathExtension("mov")
         var n = 1, out: URL
         repeat {
-            out = base.deletingLastPathComponent().appendingPathComponent(base.lastPathComponent + " кусок \(n).mp4"); n += 1
+            out = base.deletingLastPathComponent().appendingPathComponent(base.lastPathComponent + T(" кусок \(n).mp4")); n += 1
         } while FileManager.default.fileExists(atPath: out.path) || busyNames.contains(out.path)
-        askName("Название отдельного видео", out) { out in
+        askName(T("Название отдельного видео"), out) { out in
             guard self.trim === t, t.file == file else { return }
             let src = FileManager.default.fileExists(atPath: mov.path) ? mov : file
             self.queue.append(Job(src: src, out: out, from: p.lowerBound, sec: len, info: Info.read(file)))
-            t.saved.append(p); self.say("Сохраняю кусок \(spanText(len)) в «\(out.lastPathComponent)»"); self.convertNext()
+            t.saved.append(p); self.say(T("Сохраняю кусок \(spanText(len)) в «\(out.lastPathComponent)»")); self.convertNext()
         }
     }
     func makePending() {
@@ -916,13 +979,13 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         guard converting == nil, !queue.isEmpty else { return }
         let job = queue.removeFirst(), src = job.src, out = job.out, base = out.deletingPathExtension(), ext = out.pathExtension
         let part = out.deletingLastPathComponent().appendingPathComponent(base.lastPathComponent + ".part." + ext)
-        guard FileManager.default.isExecutableFile(atPath: Engine.ffmpeg) else { return say("Не найден ffmpeg, работа не выполнена", error: true) }
+        guard FileManager.default.isExecutableFile(atPath: Engine.ffmpeg) else { return say(T("Не найден ffmpeg, работа не выполнена"), error: true) }
         let total = max(job.sec, 1), p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: Engine.ffmpeg); p.qualityOfService = .utility
         let list = FileManager.default.temporaryDirectory.appendingPathComponent("kassety-\(UUID().uuidString).txt")
         if job.same, !job.parts.isEmpty {
             let text = zip(job.parts, job.lengths).map { "file '" + $0.path.replacingOccurrences(of: "'", with: "'\\''") + "'\nduration " + String(format: "%.6f", $1) + "\n" }.joined()
-            do { try text.write(to: list, atomically: true, encoding: .utf8) } catch { say("Склейка не началась: \(error.localizedDescription)", error: true); return convertNext() }
+            do { try text.write(to: list, atomically: true, encoding: .utf8) } catch { say(T("Склейка не началась: \(error.localizedDescription)"), error: true); return convertNext() }
         }
         var a = ["-v", "error", "-nostdin", "-y", "-progress", "pipe:1"]
         a += job.args(list); a += job.info.args(base.lastPathComponent, ext)
@@ -947,9 +1010,9 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
                 if let d = Engine.duration(part), abs(d - job.sec) < 2 {
                     if Engine.toTrash(gone) {
                         ok = (try? FileManager.default.moveItem(at: part, to: out)) != nil
-                        if !ok { keepPart = true; note = "Старый файл в Корзине, новый остался под именем «\(part.lastPathComponent)»" }
-                    } else { ok = false; note = "Старый файл не убирается в Корзину, замена отменена" }
-                } else { ok = false; note = "Новый файл не прошёл проверку, старый оставлен" }
+                        if !ok { keepPart = true; note = T("Старый файл в Корзине, новый остался под именем «\(part.lastPathComponent)»") }
+                    } else { ok = false; note = T("Старый файл не убирается в Корзину, замена отменена") }
+                } else { ok = false; note = T("Новый файл не прошёл проверку, старый оставлен") }
             } else if ok { ok = (try? FileManager.default.moveItem(at: part, to: out)) != nil }
             if ok, job.from == nil, job.parts.isEmpty, job.format == nil { store.removeObject(forKey: "info:" + src.path) }
             if !ok, !keepPart { try? FileManager.default.removeItem(at: part) }
@@ -957,12 +1020,12 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             DispatchQueue.main.async {
                 self.converting = nil; self.ff = nil; self.jobNow = nil
                 if ok { self.showInFinder(out, old: job.old ?? Info(), new: job.info); self.lastFile = out; self.say(job.done) }
-                else { self.say(note.isEmpty ? "Не получилось, исходные записи целы" : note, error: true) }
+                else { self.say(note.isEmpty ? T("Не получилось, исходные записи целы") : note, error: true) }
                 if let m = self.formatter { let now = self.readyFiles(); if now.isEmpty { self.formatter = nil } else { m.update(now, changed: out) } }
                 self.convertNext(); self.refreshSpace(); self.quitIfIdle()
             }
         }
-        do { try p.run() } catch { converting = nil; ff = nil; jobNow = nil; say("Работа не запустилась: \(error.localizedDescription)", error: true); quitIfIdle() }
+        do { try p.run() } catch { converting = nil; ff = nil; jobNow = nil; say(T("Работа не запустилась: \(error.localizedDescription)"), error: true); quitIfIdle() }
     }
 }
 
@@ -983,7 +1046,7 @@ func placeText(_ u: URL) -> String {
     var parts = fm.componentsToDisplay(forPath: path) ?? u.pathComponents.filter { $0 != "/" }
     if path == home || path.hasPrefix(home + "/") {
         let inside = path == home ? 0 : path.dropFirst(home.count + 1).split(separator: "/").count
-        parts = ["Домашняя папка"] + parts.suffix(inside)
+        parts = [T("Домашняя папка")] + parts.suffix(inside)
     }
     return parts.joined(separator: " › ")
 }
@@ -993,11 +1056,11 @@ struct Meter: View {
     let peak: Double
     private var part: Double { min(max((peak + 50) / 50, 0), 1) }
     private var note: (String, Color) {
-        peak > -1.5 ? ("Слишком громко, убавьте усиление", .red) : peak < -30 ? ("Почти тишина", .secondary) : ("Уровень хороший", .green)
+        peak > -1.5 ? (T("Слишком громко, убавьте усиление"), .red) : peak < -30 ? (T("Почти тишина"), .secondary) : (T("Уровень хороший"), .green)
     }
     var body: some View {
         HStack(spacing: 12) {
-            Label("Звук", systemImage: "waveform").frame(width: 76, alignment: .leading)
+            Label(T("Звук"), systemImage: "waveform").frame(width: 76, alignment: .leading)
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.12))
@@ -1008,7 +1071,7 @@ struct Meter: View {
             }.frame(height: 10)
             Text(note.0).font(.callout).foregroundStyle(note.1).frame(width: 240, alignment: .leading)
         }
-        .accessibilityElement(children: .ignore).accessibilityLabel("Уровень звука: \(note.0)")
+        .accessibilityElement(children: .ignore).accessibilityLabel(T("Уровень звука: \(note.0)"))
     }
 }
 
@@ -1220,8 +1283,8 @@ final class TrimModel: ObservableObject {
 struct PlayerNote: View {
     let preparing: Bool, failed: Bool
     var body: some View {
-        if preparing { HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Готовлю просмотр") }.foregroundStyle(.white) }
-        else if failed { Text("Просмотр этой записи не получился").foregroundStyle(.secondary) }
+        if preparing { HStack(spacing: 10) { ProgressView().controlSize(.small); Text(T("Готовлю просмотр")) }.foregroundStyle(.white) }
+        else if failed { Text(T("Просмотр этой записи не получился")).foregroundStyle(.secondary) }
     }
 }
 /// Название, длина, размер и формат записи для списков
@@ -1242,7 +1305,7 @@ struct PlayerBox: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { let v = NSView(), l = AVPlayerLayer(player: player); l.videoGravity = .resizeAspect; v.layer = l; v.wantsLayer = true; return v }
     func updateNSView(_ v: NSView, context: Context) {}
 }
-func fine(_ s: Double) -> String { clockText(s) + String(format: ",%d", Int(s * 10) % 10) }
+func fine(_ s: Double) -> String { clockText(s) + String(format: ".%d", Int(s * 10) % 10).localDecimal }
 /// Уведомление справа внизу
 struct ToastBox: View {
     @ObservedObject var e: Engine
@@ -1251,12 +1314,12 @@ struct ToastBox: View {
         HStack(spacing: 10) {
             Image(systemName: t.error ? "exclamationmark.triangle.fill" : "checkmark.circle.fill").foregroundStyle(t.error ? .orange : .green)
             Text(t.text).fixedSize(horizontal: false, vertical: true)
-            Button { e.toast = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("Закрыть")
+            Button { e.toast = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel(T("Закрыть"))
         }.padding(14).frame(maxWidth: 380).background(Color(white: 0.2), in: RoundedRectangle(cornerRadius: 12)).shadow(radius: 12).padding(18)
     }
 }
 /// Длина куска: короткие в секундах с десятыми, длинные часами и минутами
-func spanText(_ s: Double) -> String { s < 60 ? String(format: "%.1f с", s).replacingOccurrences(of: ".", with: ",") : clockText(s) }
+func spanText(_ s: Double) -> String { s < 60 ? String(format: T("%.1f с"), s).localDecimal : clockText(s) }
 /// Ловит колесо мыши и прокрутку двумя пальцами, пока открыт экран; x отдаёт, когда курсор над лентой
 struct WheelCatcher: NSViewRepresentable {
     let on: (_ dx: Double, _ dy: Double, _ x: Double?, _ width: Double, _ precise: Bool) -> Void
@@ -1293,9 +1356,9 @@ struct TrimView: View {
                 .overlay(alignment: .bottomTrailing) { if let x = e.toast { ToastBox(e: e, t: x) } }
             VStack(spacing: 12) {
                 HStack(spacing: 12) {
-                    Picker("Запись", selection: Binding(get: { t.file }, set: { new in if new != t.file { e.leave("Перейти без сохранения") { t.file = new } } })) { ForEach(t.files, id: \.self) { Text($0.deletingPathExtension().lastPathComponent + " · " + $0.pathExtension.uppercased()).tag($0) } }.frame(maxWidth: 380)
+                    Picker(T("Запись"), selection: Binding(get: { t.file }, set: { new in if new != t.file { e.leave(T("Перейти без сохранения")) { t.file = new } } })) { ForEach(t.files, id: \.self) { Text($0.deletingPathExtension().lastPathComponent + " · " + $0.pathExtension.uppercased()).tag($0) } }.frame(maxWidth: 380)
                     Spacer()
-                    Text("Исходная запись останется целой").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Text(T("Исходная запись останется целой")).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     Text(fine(t.now)).font(.title3.weight(.semibold)).monospacedDigit()
                 }
                 ViewThatFits(in: .horizontal) {
@@ -1306,23 +1369,23 @@ struct TrimView: View {
                 choice
                 HStack(spacing: 10) {
                     Button { t.split() } label: {
-                        Label("Разрезать здесь", systemImage: "scissors").fontWeight(.semibold).foregroundStyle(.black).padding(.horizontal, 14).frame(height: 34).background(yellow, in: RoundedRectangle(cornerRadius: 9))
-                    }.buttonStyle(.plain).disabled(!t.canSplit).opacity(t.canSplit ? 1 : 0.4).help("Разрезать запись на месте белой линии")
+                        Label(T("Разрезать здесь"), systemImage: "scissors").fontWeight(.semibold).foregroundStyle(.black).padding(.horizontal, 14).frame(height: 34).background(yellow, in: RoundedRectangle(cornerRadius: 9))
+                    }.buttonStyle(.plain).disabled(!t.canSplit).opacity(t.canSplit ? 1 : 0.4).help(T("Разрезать запись на месте белой линии"))
                     Spacer()
-                    Button { t.pause(); t.go(t.now - 1) } label: { Label("1 с", systemImage: "backward.fill") }.keyboardShortcut(.leftArrow, modifiers: [])
-                    Button { t.toggle() } label: { Label(t.playing ? "Пауза" : "Смотреть", systemImage: t.playing ? "pause.fill" : "play.fill").frame(width: 100) }.keyboardShortcut(.space, modifiers: [])
-                    Button { t.pause(); t.go(t.now + 1) } label: { Label("1 с", systemImage: "forward.fill") }.keyboardShortcut(.rightArrow, modifiers: [])
+                    Button { t.pause(); t.go(t.now - 1) } label: { Label(T("1 с"), systemImage: "backward.fill") }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button { t.toggle() } label: { Label(t.playing ? T("Пауза") : T("Смотреть"), systemImage: t.playing ? "pause.fill" : "play.fill").frame(width: 100) }.keyboardShortcut(.space, modifiers: [])
+                    Button { t.pause(); t.go(t.now + 1) } label: { Label(T("1 с"), systemImage: "forward.fill") }.keyboardShortcut(.rightArrow, modifiers: [])
                     Spacer()
-                    Button { t.undo() } label: { Label("Отменить", systemImage: "arrow.uturn.backward") }.disabled(!t.canUndo).keyboardShortcut("z", modifiers: .command)
+                    Button { t.undo() } label: { Label(T("Отменить"), systemImage: "arrow.uturn.backward") }.disabled(!t.canUndo).keyboardShortcut("z", modifiers: .command)
                 }.controlSize(.large)
                 HStack(spacing: 12) {
-                    Text("Останется \(clockText(t.left)) из \(clockText(t.length))").fontWeight(.semibold).foregroundStyle(yellow).monospacedDigit()
+                    Text(T("Останется \(clockText(t.left)) из \(clockText(t.length))")).fontWeight(.semibold).foregroundStyle(yellow).monospacedDigit()
                     if let c = e.converting { Text("\(c.name): \(Int(c.part * 100)) %").font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle) }
                     Spacer()
-                    Button("Проверить результат") { t.playPart() }.controlSize(.large).disabled(!t.gone.contains(true))
-                    Button("Отмена") { e.leave { e.closeTrim() } }.controlSize(.large).keyboardShortcut(.cancelAction)
+                    Button(T("Проверить результат")) { t.playPart() }.controlSize(.large).disabled(!t.gone.contains(true))
+                    Button(T("Отмена")) { e.leave { e.closeTrim() } }.controlSize(.large).keyboardShortcut(.cancelAction)
                     Button { e.saveTrim() } label: {
-                        Text("Сохранить").font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(yellow, in: RoundedRectangle(cornerRadius: 11))
+                        Text(T("Сохранить")).font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(yellow, in: RoundedRectangle(cornerRadius: 11))
                     }.buttonStyle(.plain).disabled(t.left < 1).opacity(t.left < 1 ? 0.4 : 1)
                 }
             }.padding(20)
@@ -1337,19 +1400,19 @@ struct TrimView: View {
     }
     @ViewBuilder var steps: some View {
         let fresh = !t.gone.contains(true) && t.saved.isEmpty
-        step(1, "Встаньте на место разреза", t.marks.isEmpty)
-        step(2, "Нажмите «Разрезать здесь»", t.marks.isEmpty)
-        step(3, "Выберите кусок и что с ним сделать", !t.marks.isEmpty && fresh)
+        step(1, T("Встаньте на место разреза"), t.marks.isEmpty)
+        step(2, T("Нажмите «Разрезать здесь»"), t.marks.isEmpty)
+        step(3, T("Выберите кусок и что с ним сделать"), !t.marks.isEmpty && fresh)
     }
     /// Масштаб ленты: колесо мыши, кнопки и ползунок делают одно и то же
     var scale: some View {
         let zoomed = t.zoom > 1.001
         return HStack(spacing: 8) {
-            Text(zoomed ? "На ленте \(clockText(t.origin)) – \(clockText(t.origin + t.span))" : "Колесо мыши над лентой меняет масштаб").font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-            Button { t.setZoom(t.zoom / 2) } label: { Image(systemName: "minus.magnifyingglass") }.disabled(!zoomed).keyboardShortcut("-", modifiers: .command).help("Мельче").accessibilityLabel("Мельче")
-            Slider(value: Binding(get: { t.maxZoom > 1 ? log(t.zoom) / log(t.maxZoom) : 0 }, set: { t.setZoom(pow(t.maxZoom, $0)) })).frame(width: 130).disabled(t.maxZoom <= 1).accessibilityLabel("Масштаб ленты")
-            Button { t.setZoom(t.zoom * 2) } label: { Image(systemName: "plus.magnifyingglass") }.disabled(t.zoom >= t.maxZoom - 0.001).keyboardShortcut("=", modifiers: .command).help("Крупнее").accessibilityLabel("Крупнее")
-            Button("Вся запись") { t.setZoom(1) }.disabled(!zoomed).keyboardShortcut("0", modifiers: .command).help("Показать на ленте всю запись")
+            Text(zoomed ? T("На ленте \(clockText(t.origin)) – \(clockText(t.origin + t.span))") : T("Колесо мыши над лентой меняет масштаб")).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            Button { t.setZoom(t.zoom / 2) } label: { Image(systemName: "minus.magnifyingglass") }.disabled(!zoomed).keyboardShortcut("-", modifiers: .command).help(T("Мельче")).accessibilityLabel(T("Мельче"))
+            Slider(value: Binding(get: { t.maxZoom > 1 ? log(t.zoom) / log(t.maxZoom) : 0 }, set: { t.setZoom(pow(t.maxZoom, $0)) })).frame(width: 130).disabled(t.maxZoom <= 1).accessibilityLabel(T("Масштаб ленты"))
+            Button { t.setZoom(t.zoom * 2) } label: { Image(systemName: "plus.magnifyingglass") }.disabled(t.zoom >= t.maxZoom - 0.001).keyboardShortcut("=", modifiers: .command).help(T("Крупнее")).accessibilityLabel(T("Крупнее"))
+            Button(T("Вся запись")) { t.setZoom(1) }.disabled(!zoomed).keyboardShortcut("0", modifiers: .command).help(T("Показать на ленте всю запись"))
         }.fixedSize()
     }
     /// Лента кадров: убранное затемнено, разрезы жёлтые, белая линия показывает текущее место
@@ -1373,7 +1436,7 @@ struct TrimView: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { t.drag($0.location.x, w) }.onEnded { _ in t.grip = nil })
             .simultaneousGesture(MagnificationGesture().onChanged { t.pinch(Double($0)) }.onEnded { _ in t.pinchBase = nil })
-        }.accessibilityLabel("Лента записи, разрезов: \(t.marks.count)")
+        }.accessibilityLabel(T("Лента записи, разрезов: \(t.marks.count)"))
     }
     func frames(_ w: CGFloat, _ h: CGFloat, _ k: CGFloat) -> some View {
         let o = t.origin, end = t.origin + t.span, d = t.tileLength(t.level)
@@ -1406,21 +1469,21 @@ struct TrimView: View {
     }
     func pieceButton(_ i: Int, _ off: Bool, one: Bool, chosen: Bool, width: CGFloat, height: CGFloat) -> some View {
         let p = t.piece(i), kept = t.isSaved(i), icon = kept ? "square.and.arrow.down" : off ? "xmark" : "checkmark"
-        let text = one ? "Вся запись" : (off ? "Убрано" : "Оставляем") + (kept ? ", сохранён отдельно" : "")
+        let text = one ? T("Вся запись") : (off ? T("Убрано") : T("Оставляем")) + (kept ? T(", сохранён отдельно") : "")
         return Button { t.select(i) } label: {
             ZStack {
                 RoundedRectangle(cornerRadius: 6).fill(off ? red : green.opacity(one ? 0.5 : 1))
                 ViewThatFits(in: .horizontal) {
                     Label(text, systemImage: icon)
-                    Label(off ? "Убрано" : "Оставляем", systemImage: icon)
+                    Label(off ? T("Убрано") : T("Оставляем"), systemImage: icon)
                     Image(systemName: icon)
                     Color.clear.frame(width: 1, height: 1)
                 }.font(.callout.weight(.semibold)).foregroundStyle(off ? .white : .black).lineLimit(1).padding(.horizontal, 3)
                 if chosen { RoundedRectangle(cornerRadius: 6).strokeBorder(.white, lineWidth: 2.5) }
             }.frame(width: width, height: height).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(one)
-            .help("Нажмите, чтобы выбрать этот кусок")
-            .accessibilityLabel("Кусок \(i + 1), с \(fine(p.lowerBound)) до \(fine(p.upperBound)), \(off ? "убран" : "остаётся")\(kept ? ", сохранён отдельно" : "")")
+            .help(T("Нажмите, чтобы выбрать этот кусок"))
+            .accessibilityLabel(T("Кусок \(i + 1), с \(fine(p.lowerBound)) до \(fine(p.upperBound)), \(off ? T("убран") : T("остаётся"))\(kept ? T(", сохранён отдельно") : "")"))
     }
     /// Вся запись одной полоской: видно, какая часть сейчас на ленте; полоску можно тянуть
     var map: some View {
@@ -1438,30 +1501,30 @@ struct TrimView: View {
             }
             .frame(width: w, height: h, alignment: .topLeading).clipShape(RoundedRectangle(cornerRadius: 3)).contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in if t.zoom > 1.001, w > 0 { t.pan(to: Double(v.location.x / w) * t.length - t.span / 2) } })
-        }.help("Вся запись. Светлая рамка показывает часть, которая сейчас на ленте").accessibilityHidden(true)
+        }.help(T("Вся запись. Светлая рамка показывает часть, которая сейчас на ленте")).accessibilityHidden(true)
     }
     /// Что сделать с куском, на котором стоит белая линия
     var choice: some View {
         let i = t.current, p = t.piece(i), one = t.gone.count == 1, off = t.gone[i], last = t.gone.count - 1
         return HStack(spacing: 10) {
             if one {
-                Text("Разрежьте запись, и здесь появится выбор для каждого куска").foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                Text(T("Разрежьте запись, и здесь появится выбор для каждого куска")).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
             } else {
-                Button { t.select(i - 1) } label: { Image(systemName: "chevron.left") }.disabled(i == 0).help("Предыдущий кусок").accessibilityLabel("Предыдущий кусок")
+                Button { t.select(i - 1) } label: { Image(systemName: "chevron.left") }.disabled(i == 0).help(T("Предыдущий кусок")).accessibilityLabel(T("Предыдущий кусок"))
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Кусок \(i + 1) из \(last + 1)").fontWeight(.semibold)
+                    Text(T("Кусок \(i + 1) из \(last + 1)")).fontWeight(.semibold)
                     Text("\(fine(p.lowerBound)) – \(fine(p.upperBound)) · \(spanText(p.upperBound - p.lowerBound))").font(.callout).foregroundStyle(.secondary)
                 }.monospacedDigit().lineLimit(1).fixedSize()
-                Button { t.select(i + 1) } label: { Image(systemName: "chevron.right") }.disabled(i == last).help("Следующий кусок").accessibilityLabel("Следующий кусок")
+                Button { t.select(i + 1) } label: { Image(systemName: "chevron.right") }.disabled(i == last).help(T("Следующий кусок")).accessibilityLabel(T("Следующий кусок"))
                 Spacer(minLength: 4)
-                plaque("Оставить", "checkmark", on: !off, green, dark: true) { t.set(i, gone: false) }
-                plaque("Убрать", "xmark", on: off, red, dark: false) { t.set(i, gone: true) }
+                plaque(T("Оставить"), "checkmark", on: !off, green, dark: true) { t.set(i, gone: false) }
+                plaque(T("Убрать"), "xmark", on: off, red, dark: false) { t.set(i, gone: true) }
                 Button { e.savePiece() } label: {
-                    ViewThatFits(in: .horizontal) { Label("Сохранить отдельным видео", systemImage: "square.and.arrow.down"); Label("Отдельным видео", systemImage: "square.and.arrow.down") }
+                    ViewThatFits(in: .horizontal) { Label(T("Сохранить отдельным видео"), systemImage: "square.and.arrow.down"); Label(T("Отдельным видео"), systemImage: "square.and.arrow.down") }
                         .fontWeight(.semibold).lineLimit(1).foregroundStyle(.white).padding(.horizontal, 14).frame(height: 34)
                         .background(blue.opacity(0.22), in: RoundedRectangle(cornerRadius: 9)).overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(blue, lineWidth: 1.5) }.contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Сохранить этот кусок отдельным файлом и продолжить обрезку")
+                }.buttonStyle(.plain).help(T("Сохранить этот кусок отдельным файлом и продолжить обрезку"))
             }
         }.controlSize(.large).frame(height: 38)
     }
@@ -1479,16 +1542,16 @@ struct PickView: View {
     let p: PickModel
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Какую запись обрезать").font(.title2.weight(.semibold))
-            Text(p.files.isEmpty ? "В папке «\(placeText(e.folder))» пока нет готовых записей" : "Записи из папки «\(placeText(e.folder))», новые сверху. Нажмите на нужную").lineLimit(2).foregroundStyle(.secondary)
+            Text(T("Какую запись обрезать")).font(.title2.weight(.semibold))
+            Text(p.files.isEmpty ? T("В папке «\(placeText(e.folder))» пока нет готовых записей") : T("Записи из папки «\(placeText(e.folder))», новые сверху. Нажмите на нужную")).lineLimit(2).foregroundStyle(.secondary)
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) { ForEach(p.files, id: \.self) { u in PickCard(u: u, thumbs: p.thumbs) { e.startTrim(u) } } }.padding(12)
             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
             HStack(spacing: 12) {
-                Text("Запись лежит в другой папке?").font(.callout).foregroundStyle(.secondary)
-                Button { e.openOther() } label: { Label("Открыть другое видео", systemImage: "folder") }.controlSize(.large)
+                Text(T("Запись лежит в другой папке?")).font(.callout).foregroundStyle(.secondary)
+                Button { e.openOther() } label: { Label(T("Открыть другое видео"), systemImage: "folder") }.controlSize(.large)
                 Spacer()
-                Button("Отмена") { e.pick = nil }.controlSize(.large).keyboardShortcut(.cancelAction)
+                Button(T("Отмена")) { e.pick = nil }.controlSize(.large).keyboardShortcut(.cancelAction)
             }
         }.padding(20)
     }
@@ -1503,7 +1566,7 @@ struct PickCard: View {
                 Color(white: 0.25).aspectRatio(4 / 3, contentMode: .fit).overlay { if let s = thumbs.shot[u] { Image(decorative: s, scale: 1).resizable().scaledToFill() } }.clipShape(RoundedRectangle(cornerRadius: 8))
                 FileLines(url: u, facts: thumbs.facts[u])
             }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color(white: 0.17), in: RoundedRectangle(cornerRadius: 12)).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Обрезать «\(u.deletingPathExtension().lastPathComponent)»")
+        }.buttonStyle(.plain).accessibilityLabel(T("Обрезать «\(u.deletingPathExtension().lastPathComponent)»"))
     }
 }
 /// Окно с предложенным названием нового файла
@@ -1521,7 +1584,7 @@ struct LeaveSheet: View {
                     Spacer()
                     Button(l.button) { e.confirmLeave() }.controlSize(.large)
                     Button { e.leaving = nil } label: {
-                        Text("Вернуться").font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(Color(red: 1, green: 0.8, blue: 0.2), in: RoundedRectangle(cornerRadius: 11))
+                        Text(T("Вернуться")).font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(Color(red: 1, green: 0.8, blue: 0.2), in: RoundedRectangle(cornerRadius: 11))
                     }.buttonStyle(.plain).keyboardShortcut(.defaultAction)
                 }.padding(.top, 4)
             }.padding(22).frame(width: 470).background(Color(white: 0.15), in: RoundedRectangle(cornerRadius: 16)).overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.12)) }
@@ -1538,16 +1601,16 @@ struct NameSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(a.title).font(.title3.weight(.semibold))
                 HStack(spacing: 8) {
-                    TextField("Название", text: $a.name).textFieldStyle(.roundedBorder).controlSize(.large).focused($focus).onSubmit { _ = e.confirmName() }
+                    TextField(T("Название"), text: $a.name).textFieldStyle(.roundedBorder).controlSize(.large).focused($focus).onSubmit { _ = e.confirmName() }
                     Text("." + a.ext).foregroundStyle(.secondary)
                 }
-                Text("Сохранится в папку «\(placeText(a.dir))»").lineLimit(2).font(.callout).foregroundStyle(.secondary)
+                Text(T("Сохранится в папку «\(placeText(a.dir))»")).lineLimit(2).font(.callout).foregroundStyle(.secondary)
                 if !a.problem.isEmpty { Label(a.problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 HStack(spacing: 12) {
                     Spacer()
-                    Button("Отмена") { e.naming = nil }.controlSize(.large).keyboardShortcut(.cancelAction)
+                    Button(T("Отмена")) { e.naming = nil }.controlSize(.large).keyboardShortcut(.cancelAction)
                     Button { _ = e.confirmName() } label: {
-                        Text("Сохранить").font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(Color(red: 1, green: 0.8, blue: 0.2), in: RoundedRectangle(cornerRadius: 11))
+                        Text(T("Сохранить")).font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(Color(red: 1, green: 0.8, blue: 0.2), in: RoundedRectangle(cornerRadius: 11))
                     }.buttonStyle(.plain).keyboardShortcut(.defaultAction)
                 }
             }.padding(22).frame(width: 470).background(Color(white: 0.15), in: RoundedRectangle(cornerRadius: 16)).overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.12)) }
@@ -1605,23 +1668,23 @@ struct MergeView: View {
     var body: some View {
         VStack(spacing: 16) {
             HStack(alignment: .top, spacing: 18) {
-                column("Записи в папке", "Нажмите на запись, чтобы добавить её") {
+                column(T("Записи в папке"), T("Нажмите на запись, чтобы добавить её")) {
                     ForEach(m.files, id: \.self) { u in
                         let used = m.chosen.contains(u)
                         Button { m.add(u) } label: { row(u) { Image(systemName: used ? "checkmark.circle.fill" : "plus.circle.fill").font(.title2).foregroundStyle(used ? .green : .white) }.opacity(used ? 0.5 : 1) }
-                            .buttonStyle(.plain).disabled(used).accessibilityLabel("Добавить \(title(u))")
+                            .buttonStyle(.plain).disabled(used).accessibilityLabel(T("Добавить \(title(u))"))
                     }
                 }
-                column("Порядок в готовом видео", "Стрелки меняют порядок") {
-                    if m.chosen.isEmpty { Text("Здесь появятся выбранные записи").foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 60) }
+                column(T("Порядок в готовом видео"), T("Стрелки меняют порядок")) {
+                    if m.chosen.isEmpty { Text(T("Здесь появятся выбранные записи")).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 60) }
                     ForEach(Array(m.chosen.enumerated()), id: \.element) { i, u in
                         HStack(spacing: 8) {
                             Text("\(i + 1)").font(.title3.weight(.semibold)).monospacedDigit().frame(width: 24)
                             row(u) {
                                 HStack(spacing: 4) {
-                                    icon("chevron.up", "Выше") { m.shift(u, -1) }.disabled(i == 0)
-                                    icon("chevron.down", "Ниже") { m.shift(u, 1) }.disabled(i == m.chosen.count - 1)
-                                    icon("xmark", "Убрать") { m.remove(u) }
+                                    icon("chevron.up", T("Выше")) { m.shift(u, -1) }.disabled(i == 0)
+                                    icon("chevron.down", T("Ниже")) { m.shift(u, 1) }.disabled(i == m.chosen.count - 1)
+                                    icon("xmark", T("Убрать")) { m.remove(u) }
                                 }
                             }
                         }
@@ -1631,20 +1694,20 @@ struct MergeView: View {
             if !m.problem.isEmpty { Label(m.problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .trailing) }
             HStack(alignment: .bottom, spacing: 14) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Название нового видео").font(.callout).foregroundStyle(.secondary)
-                    TextField("Название", text: $m.name).textFieldStyle(.roundedBorder).controlSize(.large).labelsHidden()
+                    Text(T("Название нового видео")).font(.callout).foregroundStyle(.secondary)
+                    TextField(T("Название"), text: $m.name).textFieldStyle(.roundedBorder).controlSize(.large).labelsHidden()
                 }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Общая длина").font(.callout).foregroundStyle(.secondary)
+                    Text(T("Общая длина")).font(.callout).foregroundStyle(.secondary)
                     Text(clockText(m.total)).font(.title2.weight(.semibold)).monospacedDigit().frame(height: 28)
                 }.frame(width: 110, alignment: .leading)
-                Button("Отмена") { e.leave { e.merge = nil } }.controlSize(.large).keyboardShortcut(.cancelAction)
+                Button(T("Отмена")) { e.leave { e.merge = nil } }.controlSize(.large).keyboardShortcut(.cancelAction)
                 Button { m.problem = e.saveMerge() ?? "" } label: {
-                    Text("Склеить").font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42)
+                    Text(T("Склеить")).font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42)
                         .background(Color(red: 1, green: 0.8, blue: 0.2), in: RoundedRectangle(cornerRadius: 11))
                 }.buttonStyle(.plain).disabled(m.chosen.count < 2).opacity(m.chosen.count < 2 ? 0.4 : 1)
             }
-            Text("Исходные записи останутся целыми").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            Text(T("Исходные записи останутся целыми")).font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
         }.padding(20)
     }
     func title(_ u: URL) -> String { u.deletingPathExtension().lastPathComponent }
@@ -1698,7 +1761,7 @@ struct FileList: View {
     @Binding var selection: URL
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Готовые записи").font(.title3.weight(.semibold))
+            Text(T("Готовые записи")).font(.title3.weight(.semibold))
             ScrollView {
                 VStack(spacing: 4) {
                     ForEach(files, id: \.self) { u in
@@ -1815,11 +1878,13 @@ final class FormatModel: ObservableObject {
     func estimate(_ t: VideoFormat) -> String {
         guard !off(t), facts.bytes > 0 else { return "" }
         let now = Double(facts.bytes)
-        guard let size = copies(t) ? now : sizes[key(t)] else { return "считаю" }
+        guard let size = copies(t) ? now : sizes[key(t)] else { return T("считаю") }
         if size < 0 { return "" }
-        let k = size / now, r = (max(k, 1 / k) * 10).rounded() / 10, word = k < 1 ? "меньше" : "больше"
-        let whole = r == r.rounded(), times = whole ? "\(Int(r))" : String(format: "%.1f", r).replacingOccurrences(of: ".", with: ",")
-        let rel = r < 1.1 ? "как сейчас" : r < 1.5 ? "на \(max(Int((abs(1 - k) * 20).rounded()) * 5, 5)) % \(word)" : "в \(times) \(whole && r >= 5 ? "раз" : "раза") \(word)"
+        let k = size / now, r = (max(k, 1 / k) * 10).rounded() / 10, small = k < 1
+        let whole = r == r.rounded(), times = whole ? "\(Int(r))" : String(format: "%.1f", r).localDecimal
+        let pct = max(Int((abs(1 - k) * 20).rounded()) * 5, 5), few = !(whole && r >= 5)
+        let rel = r < 1.1 ? T("как сейчас") : r < 1.5 ? (small ? T("на \(pct) % меньше") : T("на \(pct) % больше"))
+            : small ? (few ? T("в \(times) раза меньше") : T("в \(times) раз меньше")) : (few ? T("в \(times) раза больше") : T("в \(times) раз больше"))
         return "≈ " + Media.sizeText(size) + "\n" + rel
     }
 }
@@ -1834,41 +1899,41 @@ struct FormatView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(m.file.deletingPathExtension().lastPathComponent).font(.title3.weight(.semibold)).lineLimit(1)
-                        Text("Сейчас: \(m.about)").foregroundStyle(.secondary)
-                        Text("Новый формат").font(.callout).foregroundStyle(.secondary).padding(.top, 6)
+                        Text(T("Сейчас: \(m.about)")).foregroundStyle(.secondary)
+                        Text(T("Новый формат")).font(.callout).foregroundStyle(.secondary).padding(.top, 6)
                         ForEach(VideoFormat.allCases) { option($0) }
-                        Text("Качество картинки").font(.callout).foregroundStyle(.secondary).padding(.top, 6)
-                        Picker("Качество картинки", selection: $m.quality) { ForEach(Quality.allCases) { Text($0.title).tag($0) } }
+                        Text(T("Качество картинки")).font(.callout).foregroundStyle(.secondary).padding(.top, 6)
+                        Picker(T("Качество картинки"), selection: $m.quality) { ForEach(Quality.allCases) { Text($0.title).tag($0) } }
                             .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 400).disabled(m.format == .mkv)
-                        Text(m.format == .mkv ? "MKV переносит запись как есть, качество остаётся прежним" : m.quality.about).font(.callout).foregroundStyle(.secondary)
-                        Text("Что сделать со старым файлом").font(.callout).foregroundStyle(.secondary).padding(.top, 6)
-                        Picker("Что сделать со старым файлом", selection: $m.replace) {
-                            Text("Оставить, новый сохранить рядом").tag(false)
-                            Text("Заменить новым").tag(true)
+                        Text(m.format == .mkv ? T("MKV переносит запись как есть, качество остаётся прежним") : m.quality.about).font(.callout).foregroundStyle(.secondary)
+                        Text(T("Что сделать со старым файлом")).font(.callout).foregroundStyle(.secondary).padding(.top, 6)
+                        Picker(T("Что сделать со старым файлом"), selection: $m.replace) {
+                            Text(T("Оставить, новый сохранить рядом")).tag(false)
+                            Text(T("Заменить новым")).tag(true)
                         }.pickerStyle(.radioGroup).labelsHidden()
-                        Text(m.replace ? "Старый файл уйдёт в Корзину после проверки нового" : "Старый файл останется на месте").font(.callout).foregroundStyle(.secondary)
+                        Text(m.replace ? T("Старый файл уйдёт в Корзину после проверки нового") : T("Старый файл останется на месте")).font(.callout).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 10)
                 }
             }
             HStack(spacing: 12) {
                 if !m.problem.isEmpty { Label(m.problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).lineLimit(2) }
                 else if let c = e.converting { ProgressView(value: c.part).frame(width: 140); Text("\(c.name): \(Int(c.part * 100)) %, \(e.left)").font(.callout).lineLimit(1) }
-                else { Text("Размер оценивается по пробному сжатию кусков этой записи").font(.callout).foregroundStyle(.secondary) }
+                else { Text(T("Размер оценивается по пробному сжатию кусков этой записи")).font(.callout).foregroundStyle(.secondary) }
                 Spacer()
-                Button("Готово") { e.formatter = nil }.controlSize(.large).keyboardShortcut(.cancelAction)
+                Button(T("Готово")) { e.formatter = nil }.controlSize(.large).keyboardShortcut(.cancelAction)
                 Button { m.problem = e.startFormat() ?? "" } label: {
-                    Text("Изменить формат").font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 190, height: 42).background(yellow, in: RoundedRectangle(cornerRadius: 11))
+                    Text(T("Изменить формат")).font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 190, height: 42).background(yellow, in: RoundedRectangle(cornerRadius: 11))
                 }.buttonStyle(.plain)
             }
         }.padding(20)
     }
     func option(_ f: VideoFormat) -> some View {
-        let on = m.format == f, off = m.off(f), size = m.estimate(f), wait = size == "считаю"
+        let on = m.format == f, off = m.off(f), size = m.estimate(f), wait = size == T("считаю")
         return Button { m.format = f; m.problem = "" } label: {
             HStack(spacing: 12) {
                 Image(systemName: on ? "largecircle.fill.circle" : "circle").font(.title3).foregroundStyle(on ? yellow : .secondary)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(f.title + (m.current == f ? ", запись сейчас в нём" : "")).fontWeight(.semibold)
+                    Text(f.title + (m.current == f ? T(", запись сейчас в нём") : "")).fontWeight(.semibold)
                     Text(f.about).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
@@ -1883,13 +1948,13 @@ struct InfoFields: View {
     let yellow = Color(red: 1, green: 0.8, blue: 0.2)
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            field("Дата съёмки") { TextField("1998, 05.1998 или 24.05.1998", text: $f.info.date) }
-            field("Город или место") { TextField("Можно несколько через запятую", text: $f.info.place) }
+            field(T("Дата съёмки")) { TextField(T("1998, 05.1998 или 24.05.1998"), text: $f.info.date) }
+            field(T("Город или место")) { TextField(T("Можно несколько через запятую"), text: $f.info.place) }
             past("place", $f.info.place)
-            field("Кто в кадре") { TextField("Имена через запятую", text: $f.info.people) }
+            field(T("Кто в кадре")) { TextField(T("Имена через запятую"), text: $f.info.people) }
             past("people", $f.info.people)
             VStack(alignment: .leading, spacing: 6) {
-                Text("Теги").font(.callout).foregroundStyle(.secondary)
+                Text(T("Теги")).font(.callout).foregroundStyle(.secondary)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], spacing: 6) {
                     ForEach(f.allTags, id: \.self) { t in
                         let on = f.info.tags.contains(t)
@@ -1899,11 +1964,11 @@ struct InfoFields: View {
                         }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
-                HStack { TextField("Свой тег", text: $f.newTag).textFieldStyle(.roundedBorder).onSubmit { f.addTag() }; Button("Добавить") { f.addTag() }.disabled(f.newTag.isEmpty) }
+                HStack { TextField(T("Свой тег"), text: $f.newTag).textFieldStyle(.roundedBorder).onSubmit { f.addTag() }; Button(T("Добавить")) { f.addTag() }.disabled(f.newTag.isEmpty) }
             }
             VStack(alignment: .leading, spacing: 6) {
-                Text("Описание").font(.callout).foregroundStyle(.secondary)
-                TextField("Что происходит на записи", text: $f.info.note, axis: .vertical).lineLimit(3...6).textFieldStyle(.roundedBorder)
+                Text(T("Описание")).font(.callout).foregroundStyle(.secondary)
+                TextField(T("Что происходит на записи"), text: $f.info.note, axis: .vertical).lineLimit(3...6).textFieldStyle(.roundedBorder)
             }
         }.controlSize(.large)
     }
@@ -1915,14 +1980,14 @@ struct InfoFields: View {
         let l = Array(Memory.list(k).prefix(12)), now = Info.split(v.wrappedValue)
         if !l.isEmpty {
             HStack(alignment: .top, spacing: 10) {
-                Text("Вводили раньше").font(.callout).foregroundStyle(.secondary).fixedSize().frame(height: 28)
+                Text(T("Вводили раньше")).font(.callout).foregroundStyle(.secondary).fixedSize().frame(height: 28)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6)], alignment: .leading, spacing: 6) {
                     ForEach(l, id: \.self) { w in
                         let on = now.contains(w)
                         Button { v.wrappedValue = (on ? now.filter { $0 != w } : now + [w]).joined(separator: ", ") } label: {
                             Label(w, systemImage: on ? "checkmark" : "plus").lineLimit(1).font(.callout.weight(on ? .semibold : .regular)).foregroundStyle(on ? .black : .white)
                                 .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 28).background(on ? yellow : Color(white: 0.26), in: Capsule())
-                        }.buttonStyle(.plain).help(on ? "Убрать из поля" : "Добавить в поле").accessibilityAddTraits(on ? .isSelected : [])
+                        }.buttonStyle(.plain).help(on ? T("Убрать из поля") : T("Добавить в поле")).accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
             }.padding(.top, -6)
@@ -1935,7 +2000,7 @@ struct InfoView: View {
     var body: some View {
         VStack(spacing: 16) {
             HStack(alignment: .top, spacing: 20) {
-                FileList(files: ed.files, thumbs: ed.thumbs, selection: Binding(get: { ed.file }, set: { new in if new != ed.file { e.leave("Перейти без сохранения") { ed.file = new } } })).frame(width: 290)
+                FileList(files: ed.files, thumbs: ed.thumbs, selection: Binding(get: { ed.file }, set: { new in if new != ed.file { e.leave(T("Перейти без сохранения")) { ed.file = new } } })).frame(width: 290)
                 VStack(alignment: .leading, spacing: 8) {
                     Text(ed.file.deletingPathExtension().lastPathComponent).font(.title3.weight(.semibold)).lineLimit(1)
                     GeometryReader { g in // просмотр занимает всё место, что осталось под полями
@@ -1944,11 +2009,11 @@ struct InfoView: View {
                 }
             }
             HStack(spacing: 12) {
-                if let c = e.converting { ProgressView(value: c.part).frame(width: 140); Text(c.name).font(.callout).lineLimit(1) } else { Text("Заполняйте только то, что нужно").font(.callout).foregroundStyle(.secondary) }
+                if let c = e.converting { ProgressView(value: c.part).frame(width: 140); Text(c.name).font(.callout).lineLimit(1) } else { Text(T("Заполняйте только то, что нужно")).font(.callout).foregroundStyle(.secondary) }
                 Spacer()
-                Button("Готово") { e.leave { e.closeInfo() } }.controlSize(.large).keyboardShortcut(.cancelAction)
+                Button(T("Готово")) { e.leave { e.closeInfo() } }.controlSize(.large).keyboardShortcut(.cancelAction)
                 Button { e.saveInfo() } label: {
-                    Text("Сохранить").font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(Color(red: 1, green: 0.8, blue: 0.2), in: RoundedRectangle(cornerRadius: 11))
+                    Text(T("Сохранить")).font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(Color(red: 1, green: 0.8, blue: 0.2), in: RoundedRectangle(cornerRadius: 11))
                 }.buttonStyle(.plain)
             }
         }.padding(20)
@@ -1957,10 +2022,10 @@ struct InfoView: View {
     func preview(_ h: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Text("Просмотр").font(.callout).foregroundStyle(.secondary).fixedSize()
-                Button { ed.toggle() } label: { Image(systemName: ed.playing ? "pause.fill" : "play.fill").frame(width: 22, height: 20) }.accessibilityLabel(ed.playing ? "Пауза" : "Смотреть").disabled(ed.preparing || ed.failed)
-                Slider(value: Binding(get: { ed.now }, set: { ed.go($0) }), in: 0...max(ed.length, 1)) { Text("Место в записи") }.labelsHidden()
-                Text("\(clockText(ed.now)) из \(clockText(ed.length))").font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                Text(T("Просмотр")).font(.callout).foregroundStyle(.secondary).fixedSize()
+                Button { ed.toggle() } label: { Image(systemName: ed.playing ? "pause.fill" : "play.fill").frame(width: 22, height: 20) }.accessibilityLabel(ed.playing ? T("Пауза") : T("Смотреть")).disabled(ed.preparing || ed.failed)
+                Slider(value: Binding(get: { ed.now }, set: { ed.go($0) }), in: 0...max(ed.length, 1)) { Text(T("Место в записи")) }.labelsHidden()
+                Text(T("\(clockText(ed.now)) из \(clockText(ed.length))")).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
             }.controlSize(.large)
             PlayerBox(player: ed.player).frame(maxWidth: .infinity).frame(height: h).background(.black).clipShape(RoundedRectangle(cornerRadius: 10)).overlay { PlayerNote(preparing: ed.preparing, failed: ed.failed) }
         }
@@ -1974,7 +2039,7 @@ struct Main: View {
             // Экран записи всегда на месте: если убрать живую картинку, macOS перезапускает адаптер, а он после каждого запуска сбивает звук
             capture.opacity(other ? 0 : 1).disabled(other).accessibilityHidden(other)
             Group { if let p = e.pick { PickView(e: e, p: p) } else if let t = e.trim { TrimView(e: e, t: t) } else if let m = e.merge { MergeView(e: e, m: m) } else if let ed = e.editor { InfoView(e: e, ed: ed) } else if let m = e.formatter { FormatView(e: e, m: m) } }
-                .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(red: 0.09, green: 0.09, blue: 0.11))
+                .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(red: 0.09, green: 0.09, blue: 0.11)).id(e.lang)
         }
         .disabled(e.naming != nil || e.leaving != nil)
         .frame(minWidth: 780, minHeight: 700)
@@ -1999,7 +2064,7 @@ struct Main: View {
                 let low = Main.splash != nil && !e.recording
                 Group {
                     if !e.ready { notice("cable.connector", e.problem, "", low) }
-                    else if e.stats.signal == .blue { notice("play.slash", "Нет сигнала с магнитофона", "Нажмите Play и проверьте жёлтый кабель", low) }
+                    else if e.stats.signal == .blue { notice("play.slash", T("Нет сигнала с магнитофона"), T("Нажмите Play и проверьте жёлтый кабель"), low) }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: low ? .bottomLeading : .center) // слева: справа внизу появляются уведомления
             }
             .aspectRatio(4 / 3, contentMode: .fit).frame(maxWidth: .infinity, maxHeight: .infinity).background(.black)
@@ -2012,17 +2077,17 @@ struct Main: View {
         ZStack {
             Color.black.opacity(0.8)
             VStack(spacing: 14) {
-                Label("Работа ещё идёт", systemImage: "exclamationmark.triangle.fill").font(.title2.weight(.semibold)).symbolRenderingMode(.multicolor)
-                Text(e.converting?.name ?? "Сохраняю запись").font(.title3).multilineTextAlignment(.center).frame(maxWidth: 420)
+                Label(T("Работа ещё идёт"), systemImage: "exclamationmark.triangle.fill").font(.title2.weight(.semibold)).symbolRenderingMode(.multicolor)
+                Text(e.converting?.name ?? T("Сохраняю запись")).font(.title3).multilineTextAlignment(.center).frame(maxWidth: 420)
                 if let c = e.converting {
                     ProgressView(value: c.part).frame(width: 340)
-                    Text("\(Int(c.part * 100)) %, \(e.left)" + (e.waiting > 0 ? ", в очереди ещё \(e.waiting)" : "")).monospacedDigit()
+                    Text("\(Int(c.part * 100)) %, \(e.left)" + (e.waiting > 0 ? T(", в очереди ещё \(e.waiting)") : "")).monospacedDigit()
                 } else { ProgressView().controlSize(.small) }
-                Text("Приложение закроется само, когда закончит").foregroundStyle(.white.opacity(0.8))
-                Text("Если прервать, недоделанный файл пропадёт, исходные записи останутся").font(.callout).foregroundStyle(.white.opacity(0.6))
+                Text(T("Приложение закроется само, когда закончит")).foregroundStyle(.white.opacity(0.8))
+                Text(T("Если прервать, недоделанный файл пропадёт, исходные записи останутся")).font(.callout).foregroundStyle(.white.opacity(0.6))
                 HStack(spacing: 12) {
-                    Button("Остаться в приложении") { e.closing = false }.keyboardShortcut(.cancelAction)
-                    Button("Прервать и закрыть") { e.quitNow() }.disabled(e.converting == nil)
+                    Button(T("Остаться в приложении")) { e.closing = false }.keyboardShortcut(.cancelAction)
+                    Button(T("Прервать и закрыть")) { e.quitNow() }.disabled(e.converting == nil)
                 }.controlSize(.large).padding(.top, 8)
             }.foregroundStyle(.white).padding(34).background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 18))
         }
@@ -2050,54 +2115,54 @@ struct Main: View {
     func toast(_ t: Toast) -> some View { ToastBox(e: e, t: t) }
     var status: String {
         if e.recording {
-            let left = e.stopAfter > 0 ? ", остановится через \(clockText(max(e.stopAfter - e.stats.elapsed, 0)))" : ""
-            return (e.stats.lost + e.stats.gaps == 0 ? "Запись идёт без потерь" : "Потеряно фрагментов: \(e.stats.lost), разрывов: \(e.stats.gaps)") + left
+            let left = e.stopAfter > 0 ? T(", остановится через \(clockText(max(e.stopAfter - e.stats.elapsed, 0)))") : ""
+            return (e.stats.lost + e.stats.gaps == 0 ? T("Запись идёт без потерь") : T("Потеряно фрагментов: \(e.stats.lost), разрывов: \(e.stats.gaps)")) + left
         }
-        if e.stopChoice < 0 { return e.stopAfter > 0 ? "Запись остановится сама через \(clockText(e.stopAfter))" : "Автостоп: введите часы или минуты" }
-        return "Свободно \(Int(e.freeGB)) ГБ, около \(Int(e.freeGB / 4)) ч"
+        if e.stopChoice < 0 { return e.stopAfter > 0 ? T("Запись остановится сама через \(clockText(e.stopAfter))") : T("Автостоп: введите часы или минуты") }
+        return T("Свободно \(Int(e.freeGB)) ГБ, около \(Int(e.freeGB / 4)) ч")
     }
     var controls: some View {
         VStack(spacing: 16) {
             Meter(peak: e.ready ? e.stats.peak : -90)
             HStack(alignment: .bottom, spacing: 14) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Название кассеты").font(.callout).foregroundStyle(.secondary)
-                    TextField("Название кассеты", text: $e.name).textFieldStyle(.roundedBorder).controlSize(.large).labelsHidden()
+                    Text(T("Название кассеты")).font(.callout).foregroundStyle(.secondary)
+                    TextField(T("Название кассеты"), text: $e.name).textFieldStyle(.roundedBorder).controlSize(.large).labelsHidden()
                 }.disabled(e.recording)
-                Button { e.infoOpen.toggle() } label: { Label(e.form.info.filled > 0 ? "Сведения: \(e.form.info.filled)" : "Сведения", systemImage: "tag") }.controlSize(.large)
+                Button { e.infoOpen.toggle() } label: { Label(e.form.info.filled > 0 ? T("Сведения: \(e.form.info.filled)") : T("Сведения"), systemImage: "tag") }.controlSize(.large)
                     .popover(isPresented: Binding(get: { e.infoOpen }, set: { e.infoOpen = $0 }), arrowEdge: .top) {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text(e.recording ? "Сведения об этой записи" : "Сведения о следующей записи").font(.title3.weight(.semibold))
+                            Text(e.recording ? T("Сведения об этой записи") : T("Сведения о следующей записи")).font(.title3.weight(.semibold))
                             InfoFields(f: e.form)
                         }.padding(20).frame(width: 460)
                     }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Автостоп").font(.callout).foregroundStyle(.secondary)
+                    Text(T("Автостоп")).font(.callout).foregroundStyle(.secondary)
                     HStack(spacing: 6) {
-                        Picker("Автостоп", selection: $e.stopChoice) {
-                            Text("Выключен").tag(0.0)
-                            ForEach([0.5, 1, 1.5, 2, 3, 4], id: \.self) { h in Text("Через \(h.formatted(.number.locale(Locale(identifier: "ru")))) ч").tag(h * 3600) }
+                        Picker(T("Автостоп"), selection: $e.stopChoice) {
+                            Text(T("Выключен")).tag(0.0)
+                            ForEach([0.5, 1, 1.5, 2, 3, 4], id: \.self) { h in Text(T("Через \(h.formatted(.number.locale(Locale(identifier: "ru")))) ч")).tag(h * 3600) }
                             Divider()
-                            Text("Своё время").tag(-1.0)
+                            Text(T("Своё время")).tag(-1.0)
                         }.labelsHidden().frame(width: 140)
                         if e.stopChoice < 0 {
-                            TextField("0", text: $e.stopHours).frame(width: 40).multilineTextAlignment(.trailing).accessibilityLabel("Часы до остановки")
-                            Text("ч").fixedSize()
-                            TextField("0", text: $e.stopMinutes).frame(width: 46).multilineTextAlignment(.trailing).accessibilityLabel("Минуты до остановки")
-                            Text("мин").fixedSize()
+                            TextField("0", text: $e.stopHours).frame(width: 40).multilineTextAlignment(.trailing).accessibilityLabel(T("Часы до остановки"))
+                            Text(T("ч")).fixedSize()
+                            TextField("0", text: $e.stopMinutes).frame(width: 46).multilineTextAlignment(.trailing).accessibilityLabel(T("Минуты до остановки"))
+                            Text(T("мин")).fixedSize()
                         }
                     }.textFieldStyle(.roundedBorder).controlSize(.large)
                 }
                 Button { e.recording ? e.stop() : e.start() } label: {
-                    Label(e.finishing ? "Сохраняю…" : e.recording ? "Остановить" : "Записать", systemImage: e.recording ? "stop.fill" : "record.circle")
+                    Label(e.finishing ? T("Сохраняю…") : e.recording ? T("Остановить") : T("Записать"), systemImage: e.recording ? "stop.fill" : "record.circle")
                         .font(.title3.weight(.semibold)).foregroundStyle(.white).frame(width: 170, height: 46)
                         .background(e.recording ? Color(white: 0.32) : Color(red: 0.80, green: 0.13, blue: 0.13), in: RoundedRectangle(cornerRadius: 11))
                 }.buttonStyle(.plain).keyboardShortcut("r").disabled(!e.ready && !e.recording || e.finishing).opacity(e.ready || e.recording ? 1 : 0.45)
             }
             HStack(spacing: 22) {
-                slider("Колонки", "speaker.wave.2", $e.volume, 0...1, "\(Int(e.volume * 100)) %")
-                slider("Усиление", "dial.medium", $e.gain, 2...44, "\(Int(e.gain)) дБ")
-                Toggle("Сразу делать MP4", isOn: $e.makeMP4).toggleStyle(.checkbox).fixedSize()
+                slider(T("Колонки"), "speaker.wave.2", $e.volume, 0...1, "\(Int(e.volume * 100)) %")
+                slider(T("Усиление"), "dial.medium", $e.gain, 2...44, T("\(Int(e.gain)) дБ"))
+                Toggle(T("Сразу делать MP4"), isOn: $e.makeMP4).toggleStyle(.checkbox).fixedSize()
             }
             if let c = e.converting {
                 HStack(spacing: 12) {
@@ -2107,21 +2172,22 @@ struct Main: View {
                 }.font(.callout.weight(.medium))
             }
             HStack(spacing: 10) {
-                Text("Готовые записи").foregroundStyle(.secondary)
-                Button { e.openTrim() } label: { Label("Обрезать", systemImage: "scissors") }.disabled(e.recording || e.finishing)
-                Button { e.openMerge() } label: { Label("Склеить", systemImage: "rectangle.stack.badge.plus") }.disabled(e.recording || e.finishing)
-                Button { e.openInfo() } label: { Label("Изменить сведения", systemImage: "tag") }.disabled(e.recording || e.finishing)
-                Button { e.openFormat() } label: { Label("Формат", systemImage: "arrow.triangle.2.circlepath") }.disabled(e.recording || e.finishing)
+                Text(T("Готовые записи")).foregroundStyle(.secondary)
+                Button { e.openTrim() } label: { Label(T("Обрезать"), systemImage: "scissors") }.disabled(e.recording || e.finishing)
+                Button { e.openMerge() } label: { Label(T("Склеить"), systemImage: "rectangle.stack.badge.plus") }.disabled(e.recording || e.finishing)
+                Button { e.openInfo() } label: { Label(T("Изменить сведения"), systemImage: "tag") }.disabled(e.recording || e.finishing)
+                Button { e.openFormat() } label: { Label(T("Формат"), systemImage: "arrow.triangle.2.circlepath") }.disabled(e.recording || e.finishing)
                 Spacer()
             }.font(.callout)
             HStack(spacing: 12) {
                 Text(status).lineLimit(1).fixedSize().foregroundStyle(e.recording && e.stats.lost + e.stats.gaps > 0 ? .orange : .secondary)
-                if !e.pending.isEmpty, !e.recording { Button("Доделать MP4: \(e.pending.count)") { e.makePending() } }
+                if !e.pending.isEmpty, !e.recording { Button(T("Доделать MP4: \(e.pending.count)")) { e.makePending() } }
                 Spacer()
+                Picker("", selection: $e.lang) { ForEach(Lang.allCases, id: \.self) { l in Text(verbatim: l.title).tag(l) } }.pickerStyle(.segmented).labelsHidden().fixedSize().help(T("Язык интерфейса"))
                 Button { NSWorkspace.shared.open(e.folder) } label: { Label(placeText(e.folder), systemImage: "folder").lineLimit(1).truncationMode(.middle) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Папка для записей. Нажмите, чтобы открыть её в Finder; сменить папку можно в меню «Файл»").accessibilityLabel("Папка для записей: \(placeText(e.folder))")
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help(T("Папка для записей. Нажмите, чтобы открыть её в Finder; сменить папку можно в меню «Файл»")).accessibilityLabel(T("Папка для записей: \(placeText(e.folder))"))
             }.font(.callout)
-        }.padding(20)
+        }.padding(20).id(e.lang) // при смене языка подписи перерисовываются, живая картинка остаётся на месте
     }
     func slider(_ t: String, _ icon: String, _ v: Binding<Double>, _ r: ClosedRange<Double>, _ text: String) -> some View {
         HStack(spacing: 8) { Label(t, systemImage: icon).fixedSize(); Slider(value: v, in: r) { Text(t) }.labelsHidden(); Text(text).monospacedDigit().foregroundStyle(.secondary).frame(width: 46, alignment: .trailing) }
@@ -2133,19 +2199,46 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     // Меню «Файл»
     @objc func chooseFolder(_ s: Any?) { engine.chooseFolder() }
     @objc func showFiles(_ s: Any?) { engine.showFiles() }
+    @objc func pickLang(_ i: NSMenuItem) { if let r = i.representedObject as? String, let l = Lang(rawValue: r) { engine.lang = l } }
+    /// Меню строится заново при смене языка
+    func buildMenu() {
+        let bar = NSMenu(), app = NSMenuItem(), edit = NSMenuItem(), m = NSMenu(), em = NSMenu(title: T("Правка"))
+        m.addItem(withTitle: T("Завершить «Кассеты»"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        for (t, s, k) in [(T("Вырезать"), "cut:", "x"), (T("Копировать"), "copy:", "c"), (T("Вставить"), "paste:", "v"), (T("Выбрать всё"), "selectAll:", "a")] { em.addItem(withTitle: t, action: Selector((s)), keyEquivalent: k) }
+        let file = NSMenuItem(), fm = NSMenu(title: T("Файл"))
+        func add(_ t: String, _ s: Selector, _ k: String, shift: Bool = false) {
+            let i = fm.addItem(withTitle: t, action: s, keyEquivalent: k); i.target = self
+            if shift { i.keyEquivalentModifierMask = [.command, .shift] }
+        }
+        add(T("Папка для записей…"), #selector(Delegate.chooseFolder(_:)), "o")
+        add(T("Показать записи в Finder"), #selector(Delegate.showFiles(_:)), "r", shift: true)
+        fm.addItem(.separator())
+        add(T("Обрезать запись…"), #selector(Delegate.menuTrim(_:)), "t")
+        add(T("Склеить записи…"), #selector(Delegate.menuMerge(_:)), "j")
+        add(T("Изменить сведения…"), #selector(Delegate.menuInfo(_:)), "i")
+        add(T("Сменить формат…"), #selector(Delegate.menuFormat(_:)), "e")
+        file.submenu = fm
+        app.submenu = m; edit.submenu = em; bar.addItem(app); bar.addItem(file); bar.addItem(edit)
+        let lang = NSMenuItem(), lm = NSMenu(title: T("Язык"))
+        for l in Lang.allCases {
+            let i = lm.addItem(withTitle: l.title, action: #selector(Delegate.pickLang(_:)), keyEquivalent: ""); i.target = self; i.representedObject = l.rawValue; i.state = l == Lang.current ? .on : .off
+        }
+        lang.submenu = lm; bar.addItem(lang); NSApp.mainMenu = bar
+    }
     @objc func menuTrim(_ s: Any?) { engine.openTrim() }
     @objc func menuMerge(_ s: Any?) { engine.openMerge() }
     @objc func menuInfo(_ s: Any?) { engine.openInfo() }
     @objc func menuFormat(_ s: Any?) { engine.openFormat() }
     func validateMenuItem(_ i: NSMenuItem) -> Bool {
-        i.action == #selector(showFiles(_:)) || (!engine.recording && !engine.finishing && !engine.screenOpen && engine.naming == nil && engine.leaving == nil)
+        i.action == #selector(showFiles(_:)) || i.action == #selector(pickLang(_:)) || (!engine.recording && !engine.finishing && !engine.screenOpen && engine.naming == nil && engine.leaving == nil)
     }
     var window: NSWindow!
     func applicationWillTerminate(_ n: Notification) { Media.clearView(wait: true) }
     func applicationDidFinishLaunching(_ n: Notification) {
         Media.clearView(wait: true)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 850), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Кассеты"; window.isReleasedWhenClosed = false; window.delegate = self
+        window.title = T("Кассеты"); window.isReleasedWhenClosed = false; window.delegate = self
+        engine.onLang = { [weak self] in self?.buildMenu(); self?.window.title = T("Кассеты") }
         window.contentView = NSHostingView(rootView: Main(e: engine))
         if let s = NSScreen.main { window.setContentSize(NSSize(width: 860, height: min(850, s.visibleFrame.height - 40))) }
         window.center(); window.makeKeyAndOrderFront(nil); window.makeFirstResponder(nil); NSApp.activate()
@@ -2188,8 +2281,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
             at(2) { let ed = self.engine.editor!; print("превью: длина", ed.length, "играет", ed.playing, "плеер на", ed.player.currentTime().seconds, "кадров в списке", ed.thumbs.shot.count)
                 snap("ui-info"); self.engine.saveInfo() }
             at(6) { let f = self.engine.editor!.files[0]; print("прочитано", Info.read(f)); self.engine.closeInfo()
-                for d in ["Май 2005", "24 мая 1998", "1998-05-24", "05.1998", "лето 1999", "сент. 2001", "вчера"] { print(" дата «\(d)» →", Info(date: d).when.map { "\($0.y)-\($0.m ?? 0)-\($0.d ?? 0)" } ?? "нет") } }
-            at(7) { whenReady {
+                for d in ["Май 2005", "24 мая 1998", "1998-05-24", "05.1998", "лето 1999", "сент. 2001", "May 2005", "24 Sep 1998", "вчера"] { print(" дата «\(d)» →", Info(date: d).when.map { "\($0.y)-\($0.m ?? 0)-\($0.d ?? 0)" } ?? "нет") } }
+            at(7) { fflush(stdout); if !self.engine.ready { print("адаптер не подключён, запись со сведениями не проверяется"); fflush(stdout); exit(0) }; whenReady {
                 self.engine.form.info = Info(date: "лето 1999", place: "Тестоград", tags: ["Школа"]); print("сдвиг звука", self.engine.audioShift); self.engine.start()
                 at(1) { snap("ui-main") }
                 self.window.perform(#selector(NSWindow.performClose(_:)), with: nil, afterDelay: 6); fflush(stdout) } }
@@ -2294,6 +2387,19 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
                         self.engine.naming!.name = "  моя копия.MKV "; print("своё имя:", self.engine.confirmName() ?? "принято", "| окно закрыто:", self.engine.naming == nil)
                         at(0.5) { wait { print("файлы:", ((try? FileManager.default.contentsOfDirectory(atPath: self.engine.folder.path)) ?? []).filter { !$0.hasPrefix(".") && !$0.hasSuffix(".png") }.sorted()); fflush(stdout); exit(0) } } } } }
             return
+        case "lang": // переключение языка на ходу: главный экран, обрезка, формат, меню
+            func menu() -> String { (NSApp.mainMenu?.items ?? []).compactMap { $0.submenu?.title }.joined(separator: " | ") + " → " + (NSApp.mainMenu?.items.dropFirst().first?.submenu?.items.map(\.title).filter { !$0.isEmpty }.joined(separator: ", ") ?? "") }
+            at(1.5) { print("язык", Lang.current.rawValue, "| таблицы:", Lang.tables.mapValues(\.count), "| меню:", menu()); snap("ui-lang-0") }
+            at(2) { self.engine.lang = .en }
+            at(2.6) { print("en | окно:", self.window.title, "| меню:", menu(), "| имя новой кассеты:", T("Кассета \(3)"), "| размер:", Media.sizeText(1.5e9), "| длина:", spanText(2.5)); snap("ui-lang-en")
+                self.engine.openTrim(); self.engine.startTrim(self.engine.pick!.files[0]) }
+            at(4) { let t = self.engine.trim!; t.go(20); t.split(); t.go(40); t.split(); t.set(1, gone: true); t.select(1) }
+            at(4.6) { snap("ui-lang-en-trim"); self.engine.lang = .zh }
+            at(5.2) { snap("ui-lang-zh-trim"); self.engine.leave { self.engine.closeTrim() } }
+            at(5.6) { snap("ui-lang-zh-leave"); self.engine.confirmLeave(); self.engine.openFormat() }
+            at(8.5) { snap("ui-lang-zh-format"); print("zh | окно:", self.window.title, "| меню:", menu(), "| размер:", Media.sizeText(1.5e9)); self.engine.formatter = nil; self.engine.lang = .ru }
+            at(9) { print("ru | окно:", self.window.title, "| размер:", Media.sizeText(1.5e9), "| длина:", spanText(2.5)); fflush(stdout); exit(0) }
+            return
         case "leave": // несохранённая работа: вопрос при «Отмена», смене записи и выходе
             func q() -> String { self.engine.leaving.map { "«\($0.title)» / \($0.text) / [\($0.button)]" } ?? "вопроса нет" }
             at(1.5) { self.engine.openTrim(); self.engine.startTrim(self.engine.pick!.files[0]); self.engine.leave { self.engine.closeTrim() }
@@ -2393,23 +2499,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     static func main() {
         let a = NSApplication.shared, d = Delegate()
         a.setActivationPolicy(.regular); a.delegate = d
-        let bar = NSMenu(), app = NSMenuItem(), edit = NSMenuItem(), m = NSMenu(), em = NSMenu(title: "Правка")
-        m.addItem(withTitle: "Завершить «Кассеты»", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        for (t, s, k) in [("Вырезать", "cut:", "x"), ("Копировать", "copy:", "c"), ("Вставить", "paste:", "v"), ("Выбрать всё", "selectAll:", "a")] { em.addItem(withTitle: t, action: Selector((s)), keyEquivalent: k) }
-        let file = NSMenuItem(), fm = NSMenu(title: "Файл")
-        func add(_ t: String, _ s: Selector, _ k: String, shift: Bool = false) {
-            let i = fm.addItem(withTitle: t, action: s, keyEquivalent: k); i.target = d
-            if shift { i.keyEquivalentModifierMask = [.command, .shift] }
-        }
-        add("Папка для записей…", #selector(Delegate.chooseFolder(_:)), "o")
-        add("Показать записи в Finder", #selector(Delegate.showFiles(_:)), "r", shift: true)
-        fm.addItem(.separator())
-        add("Обрезать запись…", #selector(Delegate.menuTrim(_:)), "t")
-        add("Склеить записи…", #selector(Delegate.menuMerge(_:)), "j")
-        add("Изменить сведения…", #selector(Delegate.menuInfo(_:)), "i")
-        add("Сменить формат…", #selector(Delegate.menuFormat(_:)), "e")
-        file.submenu = fm
-        app.submenu = m; edit.submenu = em; bar.addItem(app); bar.addItem(file); bar.addItem(edit); a.mainMenu = bar
+        d.buildMenu()
         withExtendedLifetime(d) { a.run() }
     }
 }
