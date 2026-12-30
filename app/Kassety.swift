@@ -432,10 +432,39 @@ struct Job {
     }
 }
 
+/// Устройство захвата в списке выбора
+struct Source: Identifiable, Equatable { let id: String, name: String; var linked: [String] = [] }
+enum Sources {
+    /// Картинка: выбранное владельцем, иначе знакомый адаптер, иначе первое внешнее устройство
+    static func cam(_ cams: [Source], saved: String?) -> Source? {
+        cams.first { $0.id == saved } ?? cams.first { $0.name == "USB2.0 PC CAMERA" } ?? cams.first
+    }
+    /// Звук сам подбирается только к своему адаптеру: по связи устройств, по знакомой паре или по общему первому слову в названии.
+    /// Посторонний USB-звук и встроенный микрофон сами не выбираются
+    static func mic(_ mics: [Source], for cam: Source, saved: String?) -> Source? {
+        if let m = mics.first(where: { $0.id == saved }) { return m }
+        if let m = mics.first(where: { cam.linked.contains($0.id) }) { return m }
+        if cam.name == "USB2.0 PC CAMERA", let m = mics.first(where: { $0.name == "USB2.0 MIC" }) { return m }
+        let word = cam.name.split(separator: " ").first.map(String.init) ?? ""
+        let same = mics.filter { word.count > 2 && $0.name.hasPrefix(word + " ") }
+        return same.count == 1 ? same[0] : nil
+    }
+}
+
 final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     static let pcm: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1,
         AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false]
-    static let ffmpeg = "/opt/homebrew/bin/ffmpeg", ffprobe = "/opt/homebrew/bin/ffprobe"
+    /// ffmpeg ставится отдельно: Homebrew кладёт его в /opt/homebrew/bin (Apple Silicon) или в /usr/local/bin (Intel), MacPorts в /opt/local/bin
+    static func tool(_ n: String) -> String {
+        let all = ["/opt/homebrew/bin/", "/usr/local/bin/", "/opt/local/bin/"].map { $0 + n }
+        return all.first { FileManager.default.isExecutableFile(atPath: $0) } ?? all[0]
+    }
+    static var ffmpeg: String { tool("ffmpeg") }
+    static var ffprobe: String { tool("ffprobe") }
+    static var hasTools: Bool {
+        if debug, ProcessInfo.processInfo.environment["VHS_NOFF"] != nil { return false }
+        return [ffmpeg, ffprobe].allSatisfy { FileManager.default.isExecutableFile(atPath: $0) }
+    }
     /// Длина любого файла, в том числе MKV и AVI, которые система не читает
     static func duration(_ u: URL) -> Double? {
         let p = Process(), pipe = Pipe(); p.executableURL = URL(fileURLWithPath: ffprobe)
@@ -446,6 +475,30 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
 
     @Published var ready = false
+    /// Нет ffmpeg: запись работает, MP4 и работа с готовыми записями ждут установки
+    @Published var noTools = !Engine.hasTools
+    func checkTools(loud: Bool = false) {
+        let no = !Engine.hasTools
+        if no != noTools { noTools = no; if !no { say(T("ffmpeg найден, всё готово к работе")) } }
+        else if no, loud { say(T("ffmpeg пока не найден"), error: true) }
+    }
+    func copyInstall() {
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString("brew install ffmpeg", forType: .string)
+        say(T("Команда скопирована, вставьте её в Терминал"))
+    }
+    /// Перед работой с готовыми записями: без ffmpeg говорим, что делать
+    private func tools() -> Bool {
+        checkTools()
+        if noTools { say(T("Сначала установите ffmpeg: в Терминале brew install ffmpeg"), error: true) }
+        return !noTools
+    }
+    // Устройства захвата: что видно, что сейчас в работе
+    @Published var cams: [Source] = []
+    @Published var mics: [Source] = []
+    @Published var camUID = ""
+    @Published var micUID = ""
+    @Published var sourceOpen = false
+    private var linkNo = 0 // растёт при каждом переподключении: старый отложенный «готов» не должен сработать
     /// Что мешает записи. Хранится замыканием, чтобы текст менялся вместе с языком
     @Published var issue: () -> String = { T("Ищу адаптер…") }
     var problem: String { issue() }
@@ -538,7 +591,6 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     private let q = DispatchQueue(label: "capture", qos: .userInteractive)
     private let sessionQ = DispatchQueue(label: "session")
     private let speaker = AVCaptureAudioPreviewOutput()
-    private var micUID = "", camUID = ""
     // только на очереди q
     private var take: Take?, clock: CMClock?, shift = 0.0, lags: [(at: Double, lag: Double)] = [], peak = 0, signal = Signal.waiting, frameNo = 0
     // только на главной очереди
@@ -564,12 +616,13 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         let nc = NotificationCenter.default
         nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let d = n.object as? AVCaptureDevice, d.uniqueID == self.camUID || d.uniqueID == self.micUID else { return }
-            self.ready = false; self.issue = { T("Адаптер отключён, подключите его снова") }
+            self.linkNo += 1; self.ready = false; self.issue = { T("Адаптер отключён, подключите его снова") }; self.rescan()
             if self.recording { self.stop(T("Адаптер отключился, запись остановлена и сохранена"), error: true) }
         }
         nc.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if self?.ready == false { self?.connect() } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if self?.ready == false { self?.connect() } else { self?.rescan() } }
         }
+        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.checkTools() }
         nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] n in
             guard let self else { return }
             let e = (n.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? T("неизвестная ошибка")
@@ -590,13 +643,39 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
 
     // MARK: подключение
+    /// Картинку берём только у внешних устройств: встроенная камера кассету не покажет.
+    /// Камера iPhone тоже числится внешней, её убираем: иначе приложение само включило бы телефон
+    private static func devices() -> (cams: [AVCaptureDevice], mics: [AVCaptureDevice]) {
+        var seen = Set<String>()
+        let all = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .microphone], mediaType: nil, position: .unspecified).devices.filter { seen.insert($0.uniqueID).inserted }
+        return (all.filter { $0.hasMediaType(.video) && !$0.isContinuityCamera }, all.filter { $0.hasMediaType(.audio) && !$0.hasMediaType(.video) })
+    }
+    private static func lists(_ d: (cams: [AVCaptureDevice], mics: [AVCaptureDevice])) -> (cams: [Source], mics: [Source]) {
+        (d.cams.map { c in Source(id: c.uniqueID, name: c.localizedName, linked: c.linkedDevices.map(\.uniqueID)) }, d.mics.map { Source(id: $0.uniqueID, name: $0.localizedName) })
+    }
+    /// Обновить списки в окне выбора, не трогая идущий захват
+    func rescan() { sessionQ.async { let l = Engine.lists(Engine.devices()); DispatchQueue.main.async { self.cams = l.cams; self.mics = l.mics } } }
+    func openSource() { guard !recording, !finishing else { return }; rescan(); sourceOpen = true }
+    func pick(cam id: String) {
+        guard !recording, !finishing, id != camUID else { return }
+        store.set(id, forKey: "cam"); store.removeObject(forKey: "mic") // звук к новому устройству подбирается заново
+        relink()
+    }
+    func pick(mic id: String) {
+        guard !recording, !finishing, id != micUID else { return }
+        store.set(id, forKey: "mic"); relink()
+    }
+    private func relink() { linkNo += 1; ready = false; issue = { T("Переключаю устройство…") }; connect() }
     func connect() {
         sessionQ.async { [self] in
-            let found = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .microphone], mediaType: nil, position: .unspecified).devices
-            guard let cam = found.first(where: { $0.localizedName == "USB2.0 PC CAMERA" && $0.hasMediaType(.video) }),
-                  let mic = found.first(where: { $0.localizedName == "USB2.0 MIC" }) else {
-                DispatchQueue.main.async { self.issue = { T("Адаптер не найден, подключите его по USB") } }; return
+            let found = Engine.devices(), l = Engine.lists(found)
+            let camS = Sources.cam(l.cams, saved: store.string(forKey: "cam"))
+            let micS = camS.flatMap { Sources.mic(l.mics, for: $0, saved: store.string(forKey: "mic")) }
+            DispatchQueue.main.async { self.cams = l.cams; self.mics = l.mics }
+            guard let cam = found.cams.first(where: { $0.uniqueID == camS?.id }) else {
+                DispatchQueue.main.async { self.ready = false; self.issue = { T("Адаптер не найден, подключите его по USB") } }; return
             }
+            let mic = found.mics.first { $0.uniqueID == micS?.id }
             do {
                 session.beginConfiguration()
                 session.inputs.forEach(session.removeInput); session.outputs.forEach(session.removeOutput)
@@ -606,10 +685,11 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
                 ao.audioSettings = Engine.pcm
                 vo.setSampleBufferDelegate(self, queue: q); ao.setSampleBufferDelegate(self, queue: q)
                 defer { session.commitConfiguration() }
-                session.addInput(try AVCaptureDeviceInput(device: cam)); session.addInput(try AVCaptureDeviceInput(device: mic))
+                session.addInput(try AVCaptureDeviceInput(device: cam))
+                if let mic { session.addInput(try AVCaptureDeviceInput(device: mic)) }
                 for o in [vo, ao, speaker] as [AVCaptureOutput] where session.canAddOutput(o) { session.addOutput(o) }
             } catch {
-                DispatchQueue.main.async { self.issue = { T("Адаптер не открылся: \(error.localizedDescription)") } }; return
+                DispatchQueue.main.async { self.ready = false; self.issue = { T("Адаптер не открылся: \(error.localizedDescription)") } }; return
             }
             if (try? cam.lockForConfiguration()) != nil {
                 if let r = cam.activeFormat.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
@@ -620,10 +700,13 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             let clk = session.synchronizationClock
             q.async { self.clock = clk; self.signal = .waiting; self.shift = 0; self.lags = [] }
             DispatchQueue.main.async {
-                self.camUID = cam.uniqueID; self.micUID = mic.uniqueID
+                self.linkNo += 1; let no = self.linkNo
+                self.camUID = cam.uniqueID; self.micUID = mic?.uniqueID ?? ""
+                // чужой микрофон молча записал бы комнату вместо кассеты, поэтому без звука адаптера запись не разрешаем
+                guard mic != nil else { self.ready = false; self.issue = { T("Выберите, откуда брать звук") }; return }
                 self.issue = { clk == nil ? T("Захват не запустился") : T("Настраиваю звук…") }
                 // запись разрешаем, когда заминка адаптера уже позади и сдвиг измерен
-                if clk != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if self.camUID == cam.uniqueID, self.session.isRunning { self.ready = true; self.issue = { "" } } } }
+                if clk != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if self.linkNo == no, self.session.isRunning { self.ready = true; self.issue = { "" } } } }
                 self.volume = self.volume; self.applyGain()
             }
         }
@@ -782,6 +865,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     // Сведения о готовых записях
     func openInfo() {
         guard !recording, !finishing else { return }
+        guard tools() else { return }
         let ready = readyFiles()
         guard !ready.isEmpty else { return say(T("В папке пока нет готовых записей"), error: true) }
         toast = nil; editor = InfoEditor(ready, volume: Float(volume))
@@ -820,6 +904,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     // Смена формата
     func openFormat() {
         guard !recording, !finishing else { return }
+        guard tools() else { return }
         let ready = readyFiles()
         guard !ready.isEmpty else { return say(T("В папке пока нет готовых записей"), error: true) }
         toast = nil; formatter = FormatModel(ready)
@@ -873,6 +958,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     /// Сначала спрашиваем, какую запись резать
     func openTrim() {
         guard !recording, !finishing else { return }
+        guard tools() else { return }
         toast = nil; pick = PickModel(newest(in: folder))
     }
     private func newest(in dir: URL) -> [URL] {
@@ -896,6 +982,7 @@ final class Engine: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     // Склейка
     func openMerge() {
         guard !recording, !finishing else { return }
+        guard tools() else { return }
         let ready = readyFiles()
         guard ready.count > 1 else { return say(T("Для склейки нужны хотя бы две готовые записи в папке"), error: true) }
         var i = 1; while taken(T("Склейка \(i)")) || busyNames.contains(file(T("Склейка \(i)"), "mp4").path) { i += 1 }
@@ -1591,6 +1678,51 @@ struct LeaveSheet: View {
         }
     }
 }
+/// Откуда записывать: устройство картинки и устройство звука. Всё видно сразу, выбранное залито цветом
+struct SourceSheet: View {
+    @ObservedObject var e: Engine
+    static let yellow = Color(red: 1, green: 0.8, blue: 0.2)
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.6)
+            VStack(alignment: .leading, spacing: 16) {
+                Label(T("Откуда записывать"), systemImage: "cable.connector").font(.title3.weight(.semibold))
+                list(T("Картинка"), "video", e.cams, e.camUID, T("Устройств захвата не видно, подключите адаптер по USB")) { e.pick(cam: $0) }
+                list(T("Звук"), "waveform", e.mics, e.micUID, T("Источников звука не видно")) { e.pick(mic: $0) }
+                Text(T("Выбор запоминается. Звук берите у того же адаптера, что и картинку")).font(.callout).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    if !e.ready, !e.cams.isEmpty { Text(e.problem).font(.callout).foregroundStyle(.orange).lineLimit(2) }
+                    Spacer()
+                    Button { e.sourceOpen = false } label: {
+                        Text(T("Готово")).font(.title3.weight(.semibold)).foregroundStyle(.black).frame(width: 150, height: 42).background(SourceSheet.yellow, in: RoundedRectangle(cornerRadius: 11))
+                    }.buttonStyle(.plain).keyboardShortcut(.defaultAction)
+                }
+            }.foregroundStyle(.white).padding(22).frame(width: 500).background(Color(white: 0.15), in: RoundedRectangle(cornerRadius: 16)).overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.12)) }
+        }.onExitCommand { e.sourceOpen = false }
+    }
+    func list(_ title: String, _ icon: String, _ items: [Source], _ now: String, _ empty: String, _ pick: @escaping (String) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: icon).font(.headline)
+            if items.isEmpty { Text(empty).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true) } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(items) { s in
+                            let on = s.id == now
+                            Button { pick(s.id) } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                                    Text(verbatim: s.name).fontWeight(on ? .semibold : .regular).lineLimit(1)
+                                    Spacer()
+                                }.foregroundStyle(on ? Color.black : Color.white).padding(.horizontal, 12).frame(height: 34)
+                                    .background(on ? SourceSheet.yellow : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9)).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+                        }
+                    }
+                }.frame(height: min(CGFloat(items.count) * 40 - 6, 194))
+            }
+        }
+    }
+}
 struct NameSheet: View {
     @ObservedObject var e: Engine
     @ObservedObject var a: NameAsk
@@ -2041,11 +2173,12 @@ struct Main: View {
             Group { if let p = e.pick { PickView(e: e, p: p) } else if let t = e.trim { TrimView(e: e, t: t) } else if let m = e.merge { MergeView(e: e, m: m) } else if let ed = e.editor { InfoView(e: e, ed: ed) } else if let m = e.formatter { FormatView(e: e, m: m) } }
                 .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(red: 0.09, green: 0.09, blue: 0.11)).id(e.lang)
         }
-        .disabled(e.naming != nil || e.leaving != nil)
+        .disabled(e.naming != nil || e.leaving != nil || e.sourceOpen)
         .frame(minWidth: 780, minHeight: 700)
         .background(Color(red: 0.09, green: 0.09, blue: 0.11))
         .overlay { if let a = e.naming { NameSheet(e: e, a: a) } }
         .overlay(alignment: .bottomTrailing) { if other, e.trim == nil, let t = e.toast { toast(t).padding(.bottom, 66) } } // в обрезке уведомление рисует сам экран: внизу там кнопки
+        .overlay { if e.sourceOpen { SourceSheet(e: e) } }
         .overlay { if let l = e.leaving { LeaveSheet(e: e, l: l) } }
         .overlay { if e.closing { closingView } }
         .preferredColorScheme(.dark)
@@ -2063,7 +2196,7 @@ struct Main: View {
                 // поверх заставки подпись узкой полосой внизу, чтобы не закрывать картинку
                 let low = Main.splash != nil && !e.recording
                 Group {
-                    if !e.ready { notice("cable.connector", e.problem, "", low) }
+                    if !e.ready { notice("cable.connector", e.problem, "", low, !e.camUID.isEmpty && e.micUID.isEmpty ? T("Выбрать устройство") : "") { e.openSource() } }
                     else if e.stats.signal == .blue { notice("play.slash", T("Нет сигнала с магнитофона"), T("Нажмите Play и проверьте жёлтый кабель"), low) }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: low ? .bottomLeading : .center) // слева: справа внизу появляются уведомления
             }
@@ -2096,7 +2229,7 @@ struct Main: View {
         HStack(spacing: 8) { Circle().fill(.red).frame(width: 11, height: 11); Text(clockText(e.stats.elapsed)).font(.system(size: 20, weight: .semibold)).monospacedDigit() }
             .padding(.horizontal, 14).padding(.vertical, 8).background(.black.opacity(0.7), in: Capsule()).padding(16)
     }
-    @ViewBuilder func notice(_ icon: String, _ title: String, _ sub: String, _ low: Bool = false) -> some View {
+    @ViewBuilder func notice(_ icon: String, _ title: String, _ sub: String, _ low: Bool = false, _ button: String = "", _ action: @escaping () -> Void = {}) -> some View {
         if low {
             HStack(spacing: 12) {
                 Image(systemName: icon).font(.title2)
@@ -2104,11 +2237,13 @@ struct Main: View {
                     Text(title).font(.headline)
                     if !sub.isEmpty { Text(sub).font(.callout).foregroundStyle(.white.opacity(0.8)) }
                 }
+                if !button.isEmpty { Button(button, action: action).controlSize(.large).padding(.leading, 6) }
             }.foregroundStyle(.white).padding(.horizontal, 18).padding(.vertical, 12).background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 14)).padding(18)
         } else {
             VStack(spacing: 10) {
                 Image(systemName: icon).font(.system(size: 38)); Text(title).font(.title2.weight(.semibold))
                 if !sub.isEmpty { Text(sub).foregroundStyle(.white.opacity(0.8)) }
+                if !button.isEmpty { Button(button, action: action).controlSize(.large) }
             }.multilineTextAlignment(.center).foregroundStyle(.white).padding(28).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16)).padding(30)
         }
     }
@@ -2171,6 +2306,18 @@ struct Main: View {
                     Text("\(Int(c.part * 100)) %, \(e.left)").monospacedDigit().fixedSize()
                 }.font(.callout.weight(.medium))
             }
+            if e.noTools {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.title3).foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(T("Не установлен ffmpeg")).fontWeight(.semibold)
+                        Text(T("Запись работает. MP4, обрезка, склейка и смена формата ждут установки: в Терминале brew install ffmpeg")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Button(T("Скопировать команду")) { e.copyInstall() }
+                    Button(T("Проверить снова")) { e.checkTools(loud: true) }
+                }.padding(12).background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
             HStack(spacing: 10) {
                 Text(T("Готовые записи")).foregroundStyle(.secondary)
                 Button { e.openTrim() } label: { Label(T("Обрезать"), systemImage: "scissors") }.disabled(e.recording || e.finishing)
@@ -2178,6 +2325,7 @@ struct Main: View {
                 Button { e.openInfo() } label: { Label(T("Изменить сведения"), systemImage: "tag") }.disabled(e.recording || e.finishing)
                 Button { e.openFormat() } label: { Label(T("Формат"), systemImage: "arrow.triangle.2.circlepath") }.disabled(e.recording || e.finishing)
                 Spacer()
+                Button { e.openSource() } label: { Label(T("Устройство записи"), systemImage: "cable.connector") }.disabled(e.recording || e.finishing)
             }.font(.callout)
             HStack(spacing: 12) {
                 Text(status).lineLimit(1).fixedSize().foregroundStyle(e.recording && e.stats.lost + e.stats.gaps > 0 ? .orange : .secondary)
@@ -2199,6 +2347,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     // Меню «Файл»
     @objc func chooseFolder(_ s: Any?) { engine.chooseFolder() }
     @objc func showFiles(_ s: Any?) { engine.showFiles() }
+    @objc func menuSource(_ s: Any?) { engine.openSource() }
     @objc func pickLang(_ i: NSMenuItem) { if let r = i.representedObject as? String, let l = Lang(rawValue: r) { engine.lang = l } }
     /// Меню строится заново при смене языка
     func buildMenu() {
@@ -2212,6 +2361,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         }
         add(T("Папка для записей…"), #selector(Delegate.chooseFolder(_:)), "o")
         add(T("Показать записи в Finder"), #selector(Delegate.showFiles(_:)), "r", shift: true)
+        add(T("Устройство записи…"), #selector(Delegate.menuSource(_:)), "d")
         fm.addItem(.separator())
         add(T("Обрезать запись…"), #selector(Delegate.menuTrim(_:)), "t")
         add(T("Склеить записи…"), #selector(Delegate.menuMerge(_:)), "j")
@@ -2230,7 +2380,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     @objc func menuInfo(_ s: Any?) { engine.openInfo() }
     @objc func menuFormat(_ s: Any?) { engine.openFormat() }
     func validateMenuItem(_ i: NSMenuItem) -> Bool {
-        i.action == #selector(showFiles(_:)) || i.action == #selector(pickLang(_:)) || (!engine.recording && !engine.finishing && !engine.screenOpen && engine.naming == nil && engine.leaving == nil)
+        i.action == #selector(showFiles(_:)) || i.action == #selector(pickLang(_:)) || (!engine.recording && !engine.finishing && !engine.screenOpen && engine.naming == nil && engine.leaving == nil && !engine.sourceOpen)
     }
     var window: NSWindow!
     func applicationWillTerminate(_ n: Notification) { Media.clearView(wait: true) }
@@ -2386,6 +2536,22 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
                     at(0.3) { snap("ui-name-busy")
                         self.engine.naming!.name = "  моя копия.MKV "; print("своё имя:", self.engine.confirmName() ?? "принято", "| окно закрыто:", self.engine.naming == nil)
                         at(0.5) { wait { print("файлы:", ((try? FileManager.default.contentsOfDirectory(atPath: self.engine.folder.path)) ?? []).filter { !$0.hasPrefix(".") && !$0.hasSuffix(".png") }.sorted()); fflush(stdout); exit(0) } } } } }
+            return
+        case "source": // выбор устройства: подбор звука к картинке, окно выбора, запоминание, полоса про ffmpeg
+            let a = Source(id: "c1", name: "USB2.0 PC CAMERA"), b = Source(id: "c2", name: "AV TO USB2.0", linked: ["m3"]), c = Source(id: "c3", name: "USB Video")
+            let mics = [Source(id: "m0", name: "Микрофон MacBook Pro"), Source(id: "m1", name: "Plugable Audio"), Source(id: "m2", name: "USB2.0 MIC"), Source(id: "m3", name: "Digital Audio"), Source(id: "m4", name: "USB Audio Device")]
+            func n(_ s: Source?) -> String { s?.name ?? "нет" }
+            print("картинка: без выбора →", n(Sources.cam([c, a, b], saved: nil)), "| выбрана c2 →", n(Sources.cam([c, a, b], saved: "c2")), "| выбранной нет →", n(Sources.cam([c, b], saved: "zz")), "| пусто →", n(Sources.cam([], saved: nil)))
+            print("звук: к знакомому адаптеру →", n(Sources.mic(mics, for: a, saved: nil)), "| по связи →", n(Sources.mic(mics, for: b, saved: nil)), "| по слову →", n(Sources.mic(mics, for: c, saved: nil)),
+                  "| выбран вручную →", n(Sources.mic(mics, for: a, saved: "m1")), "| только чужие →", n(Sources.mic(Array(mics.prefix(2)), for: a, saved: nil)), "| два похожих →", n(Sources.mic(mics + [Source(id: "m5", name: "USB Audio 2")], for: c, saved: nil)))
+            at(2) { print("ffmpeg:", Engine.ffmpeg, "| нет инструментов:", self.engine.noTools, "| готов:", self.engine.ready, "|", self.engine.problem, "| настоящие устройства:", self.engine.cams.map(\.name), self.engine.mics.map(\.name))
+                snap("ui-source-main"); self.engine.openTrim(); print("обрезка:", self.engine.pick == nil ? "не открылась, «\(self.engine.toast?.text ?? "-")»" : "открылась"); self.engine.pick = nil; self.engine.toast = nil
+                self.engine.openSource() }
+            at(2.6) { snap("ui-source-real"); self.engine.cams = [a, b]; self.engine.mics = mics; self.engine.camUID = "c1"; self.engine.micUID = "m2" }
+            at(3) { snap("ui-source"); self.engine.pick(mic: "m1"); print("выбран звук:", store.string(forKey: "cam") ?? "-", store.string(forKey: "mic") ?? "-", "|", self.engine.problem)
+                self.engine.pick(cam: "c2"); print("выбрана картинка:", store.string(forKey: "cam") ?? "-", store.string(forKey: "mic") ?? "-") }
+            at(4.5) { print("после поиска:", self.engine.problem, "| готов:", self.engine.ready); self.engine.sourceOpen = false; self.engine.camUID = "c1"; self.engine.micUID = "" ; self.engine.issue = { T("Выберите, откуда брать звук") } }
+            at(5) { snap("ui-source-nosound"); store.removeObject(forKey: "cam"); store.removeObject(forKey: "mic"); fflush(stdout); exit(0) }
             return
         case "lang": // переключение языка на ходу: главный экран, обрезка, формат, меню
             func menu() -> String { (NSApp.mainMenu?.items ?? []).compactMap { $0.submenu?.title }.joined(separator: " | ") + " → " + (NSApp.mainMenu?.items.dropFirst().first?.submenu?.items.map(\.title).filter { !$0.isEmpty }.joined(separator: ", ") ?? "") }
