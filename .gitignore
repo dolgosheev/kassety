@@ -1,0 +1,6 @@
+.DS_Store
+/vhsrec
+/dist/
+*.app
+# исходники заставки от генератора картинок: в сборку идёт только app/splash.jpg
+/app/assets/
